@@ -1,13 +1,29 @@
-//! js-wasm32 (docs/wasm.md): a request over the browser's fetch, as Go's
-//! net/http roundtrip_js.go, for Client's send_once. The browser follows
-//! redirects, keeps cookies and applies CORS; headers it does not let a
-//! page set are left out; the connection settings (pool, TLS, HTTP/2) are
-//! the browser's. Headers named js.fetch:mode, js.fetch:credentials,
-//! js.fetch:redirect and js.fetch:cache set fetch's options of those names.
+//! js-wasm32 (docs/wasm.md): executes a request over the browser's `fetch`
+//! API for `Client::send_once`. The browser follows redirects, keeps
+//! cookies, and applies CORS; headers it does not let a page set are left
+//! out; connection settings (pool, TLS, HTTP/2) are managed by the browser.
+//! Headers named `js.fetch:mode`, `js.fetch:credentials`,
+//! `js.fetch:redirect`, and `js.fetch:cache` set the corresponding `fetch`
+//! options.
 
-use std::{future::Future, io::{self, AsyncRead, AsyncReadExt, ReadBuf}, js::{self, Value, convert::PromiseFuture}, marker::Unpin, ops::Drop, option::Option::{self, None, Some}, pin::Pin, result::Result::{self, Err, Ok}, string::{String, ToString}, task::{Context, Poll}, time::{Duration, Instant}, vec::Vec};
-use crate::{Body, Error, ErrorKind, HeaderMap, Method, Request, Response, StatusCode, Version};
+use std::{
+    future::Future,
+    io::{self, AsyncRead, AsyncReadExt, ReadBuf},
+    js::{self, Value, convert::PromiseFuture},
+    marker::Unpin,
+    ops::Drop,
+    option::Option::{self, None, Some},
+    pin::Pin,
+    result::Result::{self, Err, Ok},
+    string::{String, ToString},
+    task::{Context, Poll},
+    time::{Duration, Instant},
+    vec::Vec,
+};
+
 use url::Url;
+
+use crate::{Body, Error, ErrorKind, HeaderMap, Method, Request, Response, StatusCode, Version};
 
 // The headers fero adds that a page may not set (the browser does).
 fn forbidden(name: &str) -> bool {

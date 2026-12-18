@@ -2,18 +2,30 @@
 // requests on an HTTP/1.1 connection one after another (keep-alive), or
 // multiplexed streams on HTTP/2.
 
-use std::{any::Any, boxed::Box, future::Future, io::{self, AsyncReadExt, AsyncWriteExt, aio::BufReader}, net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs}, pin::Pin, sync::{
+use std::{
+    any::Any,
+    boxed::Box,
+    future::Future,
+    io::{self, AsyncReadExt, AsyncWriteExt, aio::BufReader},
+    net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
+    pin::Pin,
+    sync::{
         Arc, Mutex,
         aio::{Notified, Notify},
         atomic::{AtomicBool, Ordering},
-    }, task::{Context, Poll}, time::Duration};
-use crate::{
-        Body, Method, Request, Response, StatusCode, Version,
-        h2::server::{self as h2s, BoxHandler, Config as H2Config},
-        wire::{self, NetStream},
-    };
+    },
+    task::{Context, Poll},
+    time::Duration,
+};
+
 use tls::{Identity, TlsAcceptor};
 use url::Url;
+
+use crate::{
+    Body, Method, Request, Response, StatusCode, Version,
+    h2::server::{self as h2s, BoxHandler, Config as H2Config},
+    wire::{self, NetStream},
+};
 
 /// An async HTTP server: listens for connections and answers each request
 /// with a handler.
@@ -33,9 +45,9 @@ use url::Url;
 /// A panic in a handler ends its connection (HTTP/1.1) or stream (HTTP/2),
 /// not the server.
 ///
-/// A request body the handler did not read is drained (up to 256 KiB, as
-/// Go's server does) so that the connection can take the next keep-alive
-/// request. A response without a `Content-Type` that has a body gets
+/// A request body the handler did not read is drained (up to 256 KiB) so
+/// that the connection can take the next keep-alive request. A response
+/// without a `Content-Type` that has a body gets
 /// `text/plain; charset=utf-8`; one whose body has an unknown length is
 /// sent chunked.
 #[derive(Clone)]
@@ -52,7 +64,7 @@ pub struct Server {
     protocols: Protocols,
 }
 
-/// The set of protocols a [`Server`] speaks (Go's `http.Protocols`).
+/// The set of protocols a [`Server`] speaks.
 ///
 /// There are three: HTTP/1.1 (and 1.0), HTTP/2 over TLS (chosen by ALPN
 /// in the TLS handshake), and HTTP/2 without TLS ("unencrypted", spoken to
@@ -134,8 +146,7 @@ impl std::fmt::Debug for Protocols {
     }
 }
 
-/// Listens on `addr` and answers every request with `handler` (as Go's
-/// `http.ListenAndServe`).
+/// Listens on `addr` and answers every request with `handler`.
 ///
 /// This is `Server::bind(addr).await?.serve(handler).await`.
 pub async fn serve<A, F, Fut>(addr: A, handler: F) -> io::Result<()>
@@ -147,8 +158,7 @@ where
     Server::bind(addr).await?.serve(handler).await
 }
 
-/// Listens on `addr` and answers every request over https with `handler`
-/// (as Go's `http.ListenAndServeTLS`).
+/// Listens on `addr` and answers every request over HTTPS with `handler`.
 ///
 /// `cert_file` is a PEM file with the server's certificate chain (its own
 /// certificate first), `key_file` one with its private key (PKCS#8,
@@ -254,16 +264,16 @@ impl Server {
         self.addr
     }
 
-    /// Sets the time given to reading a request, its head and its body
-    /// (`None`, the default: no limit), as Go's `ReadTimeout`.
+    /// Sets the time given to reading a request, including its head and
+    /// body (`None`, the default: no limit).
     pub fn read_timeout(mut self, d: Option<Duration>) -> Server {
         self.read_timeout = d;
         self
     }
 
     /// Sets the time given to answering a request (`None`, the default: no
-    /// limit), as Go's `WriteTimeout`: a deadline from the end of the
-    /// request's head until the response has been written.
+    /// limit): a deadline from the end of the request's head until the
+    /// response has been written.
     pub fn write_timeout(mut self, d: Option<Duration>) -> Server {
         self.write_timeout = d;
         self
@@ -608,12 +618,11 @@ impl Server {
             // A handler that panics ends its connection, not the server (as
             // Go's server): catch both synchronous panics when constructing
             // the future and panics while polling it.
-            let fut = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                (&*handler)(req)
-            })) {
-                Ok(f) => f,
-                Err(_) => break,
-            };
+            let fut =
+                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (&*handler)(req))) {
+                    Ok(f) => f,
+                    Err(_) => break,
+                };
             let mut resp = match (CatchUnwindFut { fut }).await {
                 Ok(resp) => resp,
                 Err(_) => break,
@@ -709,8 +718,7 @@ async fn write_response(
     let code = resp.status.as_u16();
     let mut h = String::with_capacity(256);
     h.push_str(
-        format!("HTTP/1.1 {} {}\r\n", code, resp.status.canonical_reason().unwrap_or(""))
-            .as_str(),
+        format!("HTTP/1.1 {} {}\r\n", code, resp.status.canonical_reason().unwrap_or("")).as_str(),
     );
     if !resp.headers.contains_key("date") {
         h.push_str(format!("Date: {}\r\n", wire::now_date()).as_str());

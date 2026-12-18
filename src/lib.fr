@@ -1,11 +1,9 @@
 //! Async HTTP/1.1 and HTTP/2 clients and servers.
 //!
-//! This module is fero's counterpart of Go's `net/http`, with an API taken
-//! from the Rust crates people use: the message types ([`Request`],
-//! [`Response`], [`Method`], [`StatusCode`], [`HeaderMap`], [`Version`])
-//! follow the `http` crate, the client ([`Client`], [`ClientBuilder`],
-//! [`RequestBuilder`]) follows `reqwest`, and the [`Router`] matches
-//! patterns as Go 1.22's `ServeMux` does.
+//! This crate provides HTTP message types ([`Request`], [`Response`],
+//! [`Method`], [`StatusCode`], [`HeaderMap`], [`Version`]), a pooled async
+//! client ([`Client`], [`ClientBuilder`], [`RequestBuilder`]), an async
+//! [`Server`], and a pattern-matching [`Router`].
 //!
 //! All network and body I/O is asynchronous, built on [`std::net`],
 //! [`tls`], [`std::io::AsyncRead`] / [`std::io::AsyncWrite`],
@@ -21,10 +19,7 @@
 //!
 //! ```no_run
 //! async fn fetch() -> Result<(), http::Error> {
-//!     let body = http::get("https://www.rust-lang.org")
-//!         .await?
-//!         .text()
-//!         .await?;
+//!     let body = http::get("https://www.rust-lang.org").await?.text().await?;
 //!     println!("body = {}", body);
 //!     Ok(())
 //! }
@@ -50,12 +45,20 @@ mod router;
 mod server;
 mod wire;
 
+use std::{
+    borrow::Cow,
+    fmt::{self, Debug, Display, Formatter},
+    io::{self, AsyncRead, AsyncReadExt, ReadBuf},
+    net::SocketAddr,
+    pin::Pin,
+    str::FromStr,
+    task::{Context, Poll},
+};
+
 pub use client::{Client, ClientBuilder, RequestBuilder, get, post};
 pub use router::Router;
 pub use server::{Protocols, Server, serve, serve_tls};
-
 pub use tls::Certificate;
-use std::{borrow::Cow, fmt::{self, Debug, Display, Formatter}, io::{self, AsyncRead, AsyncReadExt, ReadBuf}, net::SocketAddr, pin::Pin, str::FromStr, task::{Context, Poll}};
 use url::Url;
 
 /// The request method (verb) of an HTTP request.
@@ -1246,8 +1249,8 @@ impl Response {
         }
     }
 
-    /// Creates an error response: the status, and `msg` and a newline as a
-    /// plain-text body (as Go's `http.Error`).
+    /// Creates an error response with `status` and `msg` followed by a
+    /// newline as a plain-text body.
     ///
     /// The response also has `X-Content-Type-Options: nosniff`.
     pub fn error(status: StatusCode, msg: &str) -> Response {
@@ -1414,10 +1417,7 @@ impl Response {
     /// ([`Error::status`]) and the response's URL ([`Error::url`]).
     pub fn error_for_status(self) -> Result<Response, Error> {
         if self.status.is_client_error() || self.status.is_server_error() {
-            let mut e = Error::new(
-                ErrorKind::Status,
-                format!("HTTP status {}", self.status),
-            );
+            let mut e = Error::new(ErrorKind::Status, format!("HTTP status {}", self.status));
             e.status = Some(self.status);
             e.url = self.url;
             return Err(e);
@@ -1429,10 +1429,7 @@ impl Response {
     /// or 5xx) without consuming the response.
     pub fn error_for_status_ref(&self) -> Result<&Response, Error> {
         if self.status.is_client_error() || self.status.is_server_error() {
-            let mut e = Error::new(
-                ErrorKind::Status,
-                format!("HTTP status {}", self.status),
-            );
+            let mut e = Error::new(ErrorKind::Status, format!("HTTP status {}", self.status));
             e.status = Some(self.status);
             e.url = self.url.clone();
             return Err(e);
@@ -1610,9 +1607,7 @@ impl Display for Error {
 
 impl Debug for Error {
     fn fmt(&self, f: &mut Formatter) -> fmt::Result {
-        f.write_fmt(
-            format_args!("http::Error {{ kind: {:?}, msg: {:?} }}", self.kind, self.msg),
-        )
+        f.write_fmt(format_args!("http::Error {{ kind: {:?}, msg: {:?} }}", self.kind, self.msg))
     }
 }
 

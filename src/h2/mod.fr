@@ -5,21 +5,30 @@
 pub(crate) mod client;
 pub(crate) mod server;
 
-use std::{collections::HashMap, future::{Future, poll_fn}, io::{
+use std::{
+    collections::HashMap,
+    future::{Future, poll_fn},
+    io::{
         self, AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf,
         aio::{BufReader, ReadHalf, WriteHalf},
-    }, pin::Pin, sync::{
+    },
+    pin::Pin,
+    sync::{
         Arc, Mutex,
         aio::{
             Notify,
             mpsc::{self, UnboundedReceiver, UnboundedSender},
         },
         atomic::{AtomicBool, AtomicUsize, Ordering},
-    }, task::{Context, JoinHandle, Poll, Waker}, time::{Duration, Instant, Sleep, sleep_until, timeout, timeout_at}};
+    },
+    task::{Context, JoinHandle, Poll, Waker},
+    time::{Duration, Instant, Sleep, sleep_until, timeout, timeout_at},
+};
+
 use crate::{
-        hpack::{Decoder, Encoder, HeaderField},
-        wire::NetStream,
-    };
+    hpack::{Decoder, Encoder, HeaderField},
+    wire::NetStream,
+};
 
 pub(crate) const PREFACE: &'static str = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n";
 

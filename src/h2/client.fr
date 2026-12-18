@@ -1,14 +1,23 @@
 // Async HTTP/2 client connection: multiplexed request streams sharing one
 // transport connection across concurrent tasks.
 
-use std::{future::{Future, poll_fn}, io::{self, AsyncReadExt, AsyncWriteExt}, pin::Pin, sync::Arc, task::{Context, Poll, Waker}, time::{Duration, Instant, sleep_until}};
-use crate::{
-        Body, HeaderMap, Method, Request, Response, StatusCode, Version,
-        h2::{self, BodyReader, Core, H2Error, PrefixReader, Settings, Stream},
-        hpack::HeaderField,
-        wire::{self, NetStream},
-    };
+use std::{
+    future::{Future, poll_fn},
+    io::{self, AsyncReadExt, AsyncWriteExt},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, Waker},
+    time::{Duration, Instant, sleep_until},
+};
+
 use url::Url;
+
+use crate::{
+    Body, HeaderMap, Method, Request, Response, StatusCode, Version,
+    h2::{self, BodyReader, Core, H2Error, PrefixReader, Settings, Stream},
+    hpack::HeaderField,
+    wire::{self, NetStream},
+};
 
 // A response's receive windows: a stream's (Go's transport: 4 MiB) and
 // the connection's (1 GiB as Go's, so streams wait only on their own).

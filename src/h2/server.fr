@@ -1,14 +1,27 @@
 // Async HTTP/2 server connection: requests arrive as streams, each answered
 // by the async handler on its own spawned task with panic recovery.
 
-use std::{any::Any, boxed::Box, future::Future, io::{self, AsyncReadExt}, net::SocketAddr, panic::{AssertUnwindSafe, catch_unwind}, pin::Pin, sync::Arc, task::{Context, Poll, Waker}, time::{Duration, Instant}};
-use crate::{
-        Body, HeaderMap, Method, Request, Response, StatusCode, Version,
-        h2::{self, BodyReader, Core, H2Error, PrefixReader, Settings, Stream},
-        hpack::HeaderField,
-        wire::{self, NetStream},
-    };
+use std::{
+    any::Any,
+    boxed::Box,
+    future::Future,
+    io::{self, AsyncReadExt},
+    net::SocketAddr,
+    panic::{AssertUnwindSafe, catch_unwind},
+    pin::Pin,
+    sync::Arc,
+    task::{Context, Poll, Waker},
+    time::{Duration, Instant},
+};
+
 use url::Url;
+
+use crate::{
+    Body, HeaderMap, Method, Request, Response, StatusCode, Version,
+    h2::{self, BodyReader, Core, H2Error, PrefixReader, Settings, Stream},
+    hpack::HeaderField,
+    wire::{self, NetStream},
+};
 
 pub(crate) type BoxHandler =
     Arc<Box<dyn Fn(Request) -> Pin<Box<dyn Future<Output = Response> + Send>> + Send + Sync>>;

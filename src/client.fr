@@ -3,15 +3,22 @@
 // speaks HTTP/2 when the server chooses it by ALPN (as Go's and reqwest's):
 // one connection per origin then carries many concurrent requests.
 
-use std::{io::{self, AsyncWriteExt, aio::BufReader}, net::{IpAddr, SocketAddr, TcpStream, lookup_host}, sync::{Arc, LazyLock, Mutex, MutexGuard, Weak}, time::{Duration, Instant, timeout_at}};
+use std::{
+    io::{self, AsyncWriteExt, aio::BufReader},
+    net::{IpAddr, SocketAddr, TcpStream, lookup_host},
+    sync::{Arc, LazyLock, Mutex, MutexGuard, Weak},
+    time::{Duration, Instant, timeout_at},
+};
+
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
-use crate::{
-        Body, Cause, Error, ErrorKind, HeaderMap, Method, Request, Response, StatusCode, Version,
-        h2::client::{self as h2c, ClientConn, TripError},
-        wire::{self, Incoming, NetStream},
-    };
 use tls::{Certificate, TlsConnector};
 use url::{Host, Url};
+
+use crate::{
+    Body, Cause, Error, ErrorKind, HeaderMap, Method, Request, Response, StatusCode, Version,
+    h2::client::{self as h2c, ClientConn, TripError},
+    wire::{self, Incoming, NetStream},
+};
 
 /// A value that can be converted to a [`Url`]: `&str`, `String`, `&String`,
 /// `Url`, or `&Url`.
@@ -65,9 +72,8 @@ static DEFAULT: LazyLock<Client> = LazyLock::new(Client::new);
 /// Sends an async `GET` request to `url` with a shared default [`Client`].
 ///
 /// This is a shortcut for `get(url).send().await` on a client that `get` and
-/// [`post`] share (as Go's `http.Get` and `DefaultClient`): their
-/// connections are reused and closed after idling 90 seconds. A program
-/// that needs other settings makes its own [`Client`].
+/// [`post`] share: their connections are reused and closed after idling 90
+/// seconds. A program that needs other settings makes its own [`Client`].
 ///
 /// # Errors
 ///
@@ -248,9 +254,9 @@ impl Default for ClientBuilder {
 }
 
 impl ClientBuilder {
-    /// Sets the time a whole request may take: from when it starts
-    /// connecting until its response's body has been read (reqwest's
-    /// total timeout, Go's `Client.Timeout`), redirects included.
+    /// Sets the total time a request may take: from when it starts
+    /// connecting until its response's body has been read, redirects
+    /// included.
     ///
     /// There is none by default. Past it, whatever the request is doing
     /// fails with an error of kind [`ErrorKind::Timeout`]: connecting,
@@ -1204,10 +1210,7 @@ impl RequestBuilder {
             None => format!("{}:", user),
         };
         let encoded = BASE64_STANDARD.encode(cred.as_bytes());
-        self.header(
-            "Authorization",
-            format!("Basic {}", encoded).as_str(),
-        )
+        self.header("Authorization", format!("Basic {}", encoded).as_str())
     }
 
     /// Adds an `Authorization` header with the bearer token.

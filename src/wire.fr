@@ -1,10 +1,21 @@
 // Async HTTP/1.1 messages on a connection (RFC 9112): transport stream,
 // deadlines, heads, body framing, chunked coding and connection return hooks.
 
-use std::{fmt::{self, Debug, Display, Formatter}, future::{Future, poll_fn}, io::{self, AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf}, net::{SocketAddr, TcpStream}, pin::Pin, sync::{Arc, Mutex}, task::{Context, Poll}, time::{Duration, Instant, Sleep, sleep_until, timeout_at}};
-use crate::{Body, HeaderMap, StatusCode, bytes_to_string_lossy, is_token};
+use std::{
+    fmt::{self, Debug, Display, Formatter},
+    future::{Future, poll_fn},
+    io::{self, AsyncBufRead, AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt, ReadBuf},
+    net::{SocketAddr, TcpStream},
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{Context, Poll},
+    time::{Duration, Instant, Sleep, sleep_until, timeout_at},
+};
+
 use tls::TlsStream;
 use url::Url;
+
+use crate::{Body, HeaderMap, StatusCode, bytes_to_string_lossy, is_token};
 
 /// The deadline `d` from now (`None`: no deadline).
 pub(crate) fn after(d: Option<Duration>) -> Option<Instant> {
