@@ -62,7 +62,7 @@ where
 /// A connection's async stream: plain TCP or TLS over TCP.
 pub(crate) enum NetStream {
     Plain(TcpStream),
-    Tls(TlsStream<TcpStream>),
+    Tls(Box<TlsStream<TcpStream>>),
 }
 
 impl Unpin for NetStream {}
@@ -73,7 +73,7 @@ impl NetStream {
     }
 
     pub(crate) fn tls(s: TlsStream<TcpStream>) -> NetStream {
-        NetStream::Tls(s)
+        NetStream::Tls(Box::new(s))
     }
 
     /// The protocol chosen by ALPN (TLS), owned.
@@ -131,7 +131,7 @@ impl AsyncRead for NetStream {
     ) -> Poll<io::Result<()>> {
         match Pin::get_mut(self) {
             NetStream::Plain(s) => Pin::new(s).poll_read(cx, buf),
-            NetStream::Tls(s) => Pin::new(s).poll_read(cx, buf),
+            NetStream::Tls(s) => Pin::new(&mut **s).poll_read(cx, buf),
         }
     }
 }
@@ -140,21 +140,21 @@ impl AsyncWrite for NetStream {
     fn poll_write(self: Pin<&mut Self>, cx: &mut Context, buf: &[u8]) -> Poll<io::Result<usize>> {
         match Pin::get_mut(self) {
             NetStream::Plain(s) => Pin::new(s).poll_write(cx, buf),
-            NetStream::Tls(s) => Pin::new(s).poll_write(cx, buf),
+            NetStream::Tls(s) => Pin::new(&mut **s).poll_write(cx, buf),
         }
     }
 
     fn poll_flush(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         match Pin::get_mut(self) {
             NetStream::Plain(s) => Pin::new(s).poll_flush(cx),
-            NetStream::Tls(s) => Pin::new(s).poll_flush(cx),
+            NetStream::Tls(s) => Pin::new(&mut **s).poll_flush(cx),
         }
     }
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context) -> Poll<io::Result<()>> {
         match Pin::get_mut(self) {
             NetStream::Plain(s) => Pin::new(s).poll_shutdown(cx),
-            NetStream::Tls(s) => Pin::new(s).poll_shutdown(cx),
+            NetStream::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
         }
     }
 }
@@ -162,7 +162,7 @@ impl AsyncWrite for NetStream {
 /// The request target of `u`: `"/path?query"`.
 pub(crate) fn target_of(u: &Url) -> String {
     let mut s = u.path().to_string();
-    if s.len() == 0 {
+    if s.is_empty() {
         s.push('/');
     }
     if let Some(q) = u.query() {
@@ -241,8 +241,8 @@ fn poll_read_line_limited<R: AsyncBufRead + Unpin>(
                 }
                 Poll::Pending => return Poll::Pending,
             };
-            if avail.len() == 0 {
-                if v.len() == 0 {
+            if avail.is_empty() {
+                if v.is_empty() {
                     return Poll::Ready(Ok(None));
                 }
                 return Poll::Ready(Err(HeadError::Io(io::Error::new(
@@ -272,7 +272,7 @@ fn poll_read_line_limited<R: AsyncBufRead + Unpin>(
             break;
         }
     }
-    if v.len() > 0 && v[v.len() - 1] == b'\r' {
+    if !v.is_empty() && v[v.len() - 1] == b'\r' {
         v.pop();
     }
     let bytes = std::mem::take(v);
@@ -303,7 +303,7 @@ fn parse_header_line<'a>(line: &'a str) -> Result<(&'a str, &'a str), HeadError>
         None => return Err(refused(StatusCode::BAD_REQUEST, "malformed header line")),
     };
     let name = &line[0..colon];
-    if name.len() == 0 || !name.as_bytes().iter().all(|c| is_token(*c)) {
+    if name.is_empty() || !name.as_bytes().iter().all(|c| is_token(*c)) {
         return Err(refused(StatusCode::BAD_REQUEST, "invalid header name"));
     }
     let value = line[colon + 1..].trim_matches(|c: char| c == ' ' || c == '\t');
@@ -327,7 +327,7 @@ pub(crate) async fn read_headers<R: AsyncBufRead + Unpin>(
                 )));
             }
         };
-        if line.len() == 0 {
+        if line.is_empty() {
             return Ok(h);
         }
         total += line.len();
@@ -379,7 +379,7 @@ pub(crate) fn framing(h: &HeaderMap) -> Result<(u8, u64), HeadError> {
         return Ok((CHUNKED, 0));
     }
     let all = h.get_all("content-length");
-    if all.len() > 0 {
+    if !all.is_empty() {
         let mut n: Option<u64> = None;
         for v in all.iter() {
             for part in v.split(',') {
@@ -606,7 +606,7 @@ fn parse_chunk_size(line: &str) -> io::Result<u64> {
         Some(i) => line[0..i].trim(),
         None => line.trim(),
     };
-    if hex.len() == 0 || hex.len() > 16 {
+    if hex.is_empty() || hex.len() > 16 {
         return Err(bad("invalid chunk size"));
     }
     match u64::from_str_radix(hex, 16) {
@@ -716,7 +716,7 @@ fn poll_chunked_step<R: AsyncBufRead + Unpin>(
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
                     Poll::Pending => return Poll::Pending,
                 };
-                if line.len() == 0 {
+                if line.is_empty() {
                     *phase = ChunkPhase::Done;
                     return Poll::Ready(Ok(true));
                 }
@@ -1180,7 +1180,7 @@ pub(crate) async fn write_body<W: AsyncWrite + Unpin>(
     chunked: bool,
 ) -> io::Result<()> {
     if let Some(b) = body.as_bytes_opt() {
-        if b.len() == 0 {
+        if b.is_empty() {
             if chunked {
                 w.write_all(b"0\r\n\r\n").await?;
             }

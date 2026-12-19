@@ -764,7 +764,7 @@ impl Client {
         let mut defaults = HeaderMap::new();
         if !req.headers.contains_key("user-agent")
             && !self.inner.headers.contains_key("user-agent")
-            && self.inner.user_agent.len() > 0
+            && !self.inner.user_agent.is_empty()
         {
             defaults.append("user-agent", self.inner.user_agent.as_str());
         }
@@ -800,15 +800,18 @@ impl Client {
             h.push_str("Host: ");
             h.push_str(host);
             if explicit_port {
-                h.push_str(format!(":{}", port).as_str());
+                let _ = std::fmt::write(&mut h, format_args!(":{}", port));
             }
             h.push_str("\r\n");
         }
         if !req.headers.contains_key("user-agent")
             && !self.inner.headers.contains_key("user-agent")
-            && self.inner.user_agent.len() > 0
+            && !self.inner.user_agent.is_empty()
         {
-            h.push_str(format!("User-Agent: {}\r\n", self.inner.user_agent).as_str());
+            let _ = std::fmt::write(
+                &mut h,
+                format_args!("User-Agent: {}\r\n", self.inner.user_agent),
+            );
         }
         if !req.headers.contains_key("accept") && !self.inner.headers.contains_key("accept") {
             h.push_str("Accept: */*\r\n");
@@ -827,7 +830,7 @@ impl Client {
             match req.body.len() {
                 Some(n) => {
                     if n > 0 || !(req.method == Method::GET || req.method == Method::HEAD) {
-                        h.push_str(format!("Content-Length: {}\r\n", n).as_str());
+                        let _ = std::fmt::write(&mut h, format_args!("Content-Length: {}\r\n", n));
                     }
                 }
                 None => h.push_str("Transfer-Encoding: chunked\r\n"),

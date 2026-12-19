@@ -70,7 +70,7 @@ impl HeaderField {
 
     /// Whether it is a pseudo-header (a name starting with ':').
     pub fn is_pseudo(&self) -> bool {
-        self.name.starts_with(":")
+        self.name.starts_with(':')
     }
 }
 
@@ -512,7 +512,7 @@ impl Decoder {
                 out.push(f);
             } else if c & 224 == 32 {
                 // Dynamic table size update (6.3): only before the fields.
-                if out.len() > 0 {
+                if !out.is_empty() {
                     return Err(bad("dynamic table size update after a header field"));
                 }
                 let v = read_int(b, &mut pos, 5)? as usize;

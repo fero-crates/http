@@ -683,7 +683,7 @@ impl Core {
             sg.pos = 0;
             self.give_back_conn_locked(state, unread);
         }
-        if state.streams.len() == 0 {
+        if state.streams.is_empty() {
             state.idle_since = Instant::now();
         }
     }
@@ -852,7 +852,7 @@ impl Core {
         end: bool,
         deadline: Option<Instant>,
     ) -> io::Result<()> {
-        if data.len() == 0 && !end {
+        if data.is_empty() && !end {
             return Ok(());
         }
         let mut at = 0usize;
@@ -907,14 +907,13 @@ impl Core {
                             // Register waker for stream reset/window and (if
                             // needed) conn window.
                             sg.send_waker = Some(cx.waker().clone());
-                            if state.send_window <= 0 {
-                                if !state
+                            if state.send_window <= 0
+                                && !state
                                     .conn_send_waiters
                                     .iter()
                                     .any(|x| x.will_wake(cx.waker()))
-                                {
-                                    state.conn_send_waiters.push(cx.waker().clone());
-                                }
+                            {
+                                state.conn_send_waiters.push(cx.waker().clone());
                             }
                             should_poll_sleep = sleep.is_some();
                             None
@@ -1356,7 +1355,7 @@ impl Core {
             }
             if sg.reset.is_some() {
                 self.give_back_conn_locked(&mut state, f.payload.len() as i64);
-            } else if f.payload.len() > 0 {
+            } else if !f.payload.is_empty() {
                 sg.buf.extend_from_slice(f.payload.as_slice());
             }
             if end {
@@ -1384,7 +1383,7 @@ impl Core {
                     if state.dead.is_some() {
                         return;
                     }
-                    if state.streams.len() == 0 && state.handlers == 0 {
+                    if state.streams.is_empty() && state.handlers == 0 {
                         let elapsed = state.idle_since.elapsed();
                         if elapsed >= d {
                             None
@@ -1705,7 +1704,7 @@ pub(crate) fn connection_specific(name: &str) -> bool {
 // (pseudo-headers aside), a value without NUL, CR or LF.
 pub(crate) fn valid_field(f: &HeaderField) -> bool {
     let n = f.name.as_bytes();
-    let start = if n.len() > 0 && n[0] == b':' { 1 } else { 0 };
+    let start = if !n.is_empty() && n[0] == b':' { 1 } else { 0 };
     if n.len() == start {
         return false;
     }

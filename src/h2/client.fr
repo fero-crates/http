@@ -6,7 +6,7 @@ use std::{
     io::{self, AsyncReadExt, AsyncWriteExt},
     pin::Pin,
     sync::Arc,
-    task::{Context, Poll, Waker},
+    task::{Poll, Waker},
     time::{Duration, Instant, sleep_until},
 };
 
@@ -57,8 +57,8 @@ pub(crate) async fn start(net: NetStream, key: &str) -> io::Result<ClientConn> {
     let (c, writer_handle) = Core::new(wh, false, &settings, false);
     Core::start_idle_timeout(&c, Duration::from_secs(IDLE));
     let rc = c.clone();
-    let mut r = io::aio::BufReader::with_capacity(65536, PrefixReader::new(Vec::new(), rh));
     std::task::spawn(async move {
+        let mut r = io::aio::BufReader::with_capacity(65536, PrefixReader::new(Vec::new(), rh));
         rc.read_loop(
             &mut r,
             writer_handle,
@@ -186,7 +186,7 @@ impl ClientConn {
     pub fn close_if_idle(&self) {
         let idle = {
             let state = self.c.mu.lock().unwrap();
-            state.streams.len() == 0 && state.dead.is_none()
+            state.streams.is_empty() && state.dead.is_none()
         };
         if idle {
             self.c.goaway(h2::NO_ERROR, "idle");
@@ -290,7 +290,7 @@ async fn wait_head(
         Some(d) => Some(sleep_until(d)),
         None => None,
     };
-    poll_fn(|cx: &mut Context| {
+    poll_fn(|cx: &mut std::task::Context| {
         let mut wakers: Vec<Waker> = Vec::new();
         let mut should_poll_sleep = false;
         let res: Option<Result<(Vec<HeaderField>, Option<u64>, bool), TripError>> = {

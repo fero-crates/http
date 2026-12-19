@@ -138,7 +138,7 @@ impl Method {
     /// Returns [`InvalidMethod`] if `b` is empty or has a byte that is not
     /// allowed in a token.
     pub fn from_bytes(b: &[u8]) -> Result<Method, InvalidMethod> {
-        if b.len() == 0 {
+        if b.is_empty() {
             return Err(InvalidMethod {});
         }
         for c in b.iter() {
@@ -580,7 +580,7 @@ impl HeaderMap {
 
     /// Returns `true` if the map has no values.
     pub fn is_empty(&self) -> bool {
-        self.v.len() == 0
+        self.v.is_empty()
     }
 
     /// Returns the first value of the header `name`, if it has any.

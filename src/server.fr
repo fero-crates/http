@@ -475,7 +475,7 @@ impl Server {
             let was_first = first;
             first = false;
             // Empty lines before a request are ignored (RFC 9112 2.2).
-            if line.len() == 0 {
+            if line.is_empty() {
                 continue;
             }
             let read_dl = if was_first {
@@ -553,7 +553,7 @@ impl Server {
                 Some(h) => h,
                 None => addr.as_str(),
             };
-            let url = if target.starts_with("/") {
+            let url = if target.starts_with('/') {
                 Url::for_request(scheme, host, target.as_str())
             } else if target == "*" {
                 Url::for_request(scheme, host, "/")
@@ -639,10 +639,8 @@ impl Server {
                         None => break,
                     };
                     let mut inc = wire::Incoming::from_state(st).with_deadline(read_dl);
-                    if !inc.is_done() {
-                        if !inc.drain(256 * 1024).await {
-                            keep = false;
-                        }
+                    if !inc.is_done() && !inc.drain(256 * 1024).await {
+                        keep = false;
                     }
                     if inc.is_failed() {
                         keep = false;
@@ -679,7 +677,7 @@ fn parse_request_line(line: &str) -> Result<(Method, String, Version), StatusCod
     let m = parts.next().unwrap_or("");
     let t = parts.next().unwrap_or("");
     let v = parts.next().unwrap_or("");
-    if parts.next().is_some() || t.len() == 0 {
+    if parts.next().is_some() || t.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
     let method = match Method::from_bytes(m.as_bytes()) {
@@ -717,11 +715,12 @@ async fn write_response(
 ) -> io::Result<()> {
     let code = resp.status.as_u16();
     let mut h = String::with_capacity(256);
-    h.push_str(
-        format!("HTTP/1.1 {} {}\r\n", code, resp.status.canonical_reason().unwrap_or("")).as_str(),
+    let _ = std::fmt::write(
+        &mut h,
+        format_args!("HTTP/1.1 {} {}\r\n", code, resp.status.canonical_reason().unwrap_or("")),
     );
     if !resp.headers.contains_key("date") {
-        h.push_str(format!("Date: {}\r\n", wire::now_date()).as_str());
+        let _ = std::fmt::write(&mut h, format_args!("Date: {}\r\n", wire::now_date()));
     }
     let no_body = code == 204 || code == 304 || (code >= 100 && code < 200);
     let mut chunked = false;
@@ -730,7 +729,9 @@ async fn write_response(
         && !resp.headers.contains_key("transfer-encoding")
     {
         match resp.body.len() {
-            Some(n) => h.push_str(format!("Content-Length: {}\r\n", n).as_str()),
+            Some(n) => {
+                let _ = std::fmt::write(&mut h, format_args!("Content-Length: {}\r\n", n));
+            }
             None => {
                 if version == Version::HTTP_11 {
                     if !is_head {

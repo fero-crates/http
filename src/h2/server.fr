@@ -69,7 +69,7 @@ impl std::ops::Drop for HandlerGuard {
     fn drop(&mut self) {
         let mut state = self.c.mu.lock().unwrap();
         state.handlers -= 1;
-        if state.handlers == 0 && state.streams.len() == 0 {
+        if state.handlers == 0 && state.streams.is_empty() {
             state.idle_since = Instant::now();
         }
     }
@@ -300,7 +300,7 @@ fn request(
         return Err(Some(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE));
     }
     // (Cookies split over fields are one again, RFC 9113 8.2.3.)
-    if cookies.len() > 0 {
+    if !cookies.is_empty() {
         headers.append("cookie", cookies.join("; ").as_str());
     }
     let method = match method {
@@ -315,7 +315,7 @@ fn request(
     }
     let (scheme, target) = match (scheme, path) {
         (Some(s), Some(p)) => {
-            if p.len() == 0 {
+            if p.is_empty() {
                 return Err(None);
             } else {
                 (s, p)
@@ -345,7 +345,7 @@ fn request(
     if end && want.is_some_and(|n| n != 0) {
         return Err(None);
     }
-    let path_str = if target.starts_with("/") {
+    let path_str = if target.starts_with('/') {
         target.as_str()
     } else if target == "*" {
         "/"

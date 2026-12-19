@@ -211,7 +211,7 @@ impl Router {
             Some(b) => ends_in_rest(&self.routes[b]),
             None => true,
         };
-        if subtree && !path.ends_with("/") && self.would_match_dir(path.as_str(), host.as_str()) {
+        if subtree && !path.ends_with('/') && self.would_match_dir(path.as_str(), host.as_str()) {
             let mut to = format!("{}/", path);
             if let Some(q) = req.query() {
                 to = format!("{}?{}", to, q);
@@ -225,7 +225,7 @@ impl Router {
                 r.handler.clone()
             }
             None => {
-                if path_matched && allow.len() > 0 {
+                if path_matched && !allow.is_empty() {
                     return Response::error(StatusCode::METHOD_NOT_ALLOWED, "Method Not Allowed")
                         .with_header("Allow", allow.join(", ").as_str());
                 }
@@ -249,9 +249,9 @@ impl Router {
                     continue;
                 }
             }
-            if r.segs.len() > 0 {
+            if !r.segs.is_empty() {
                 if let Seg::Rest(n) = &r.segs[r.segs.len() - 1] {
-                    if n.len() == 0 && r.segs.len() == segs.len() && matches(r, &segs) {
+                    if n.is_empty() && r.segs.len() == segs.len() && matches(r, &segs) {
                         return true;
                     }
                 }
@@ -309,7 +309,7 @@ fn parse_pattern(pattern: &str, handler: BoxHandler) -> Route {
     for i in 0..parts.len() {
         let p = parts[i];
         let last = i + 1 == parts.len();
-        if p.starts_with("{") && p.ends_with("}") {
+        if p.starts_with('{') && p.ends_with('}') {
             let name = &p[1..p.len() - 1];
             if name == "$" {
                 if !last {
@@ -322,7 +322,7 @@ fn parse_pattern(pattern: &str, handler: BoxHandler) -> Route {
                 }
                 segs.push(Seg::Rest(name[0..name.len() - 3].to_string()));
             } else {
-                if name.len() == 0 {
+                if name.is_empty() {
                     fail("empty wildcard");
                 }
                 for s in segs.iter() {
@@ -334,9 +334,9 @@ fn parse_pattern(pattern: &str, handler: BoxHandler) -> Route {
                 }
                 segs.push(Seg::Wild(name.to_string()));
             }
-        } else if p.contains("{") || p.contains("}") {
+        } else if p.contains('{') || p.contains('}') {
             fail("wildcard must be a whole segment");
-        } else if last && p.len() == 0 {
+        } else if last && p.is_empty() {
             // A final slash: everything under it.
             segs.push(Seg::Rest(String::new()));
         } else {
@@ -357,7 +357,7 @@ fn parse_pattern(pattern: &str, handler: BoxHandler) -> Route {
 
 // The decoded segments of a path ("/a/b/" -> ["a", "b", ""]).
 fn split_path(path: &str) -> Vec<String> {
-    let p = if path.starts_with("/") {
+    let p = if path.starts_with('/') {
         &path[1..]
     } else {
         path
@@ -374,7 +374,7 @@ fn matches(r: &Route, segs: &[String]) -> bool {
         match &r.segs[i] {
             Seg::Rest(_) => return i <= segs.len(),
             Seg::Wild(_) => {
-                if i >= segs.len() || segs[i].len() == 0 {
+                if i >= segs.len() || segs[i].is_empty() {
                     return false;
                 }
             }
@@ -386,7 +386,7 @@ fn matches(r: &Route, segs: &[String]) -> bool {
         }
     }
     if r.exact {
-        return segs.len() == r.segs.len() + 1 && segs[segs.len() - 1].len() == 0;
+        return segs.len() == r.segs.len() + 1 && segs[segs.len() - 1].is_empty();
     }
     segs.len() == r.segs.len()
 }
@@ -397,7 +397,7 @@ fn bind(r: &Route, segs: &[String], req: &mut Request) {
         match &r.segs[i] {
             Seg::Wild(n) => req.set_path_value(n.as_str(), segs[i].as_str()),
             Seg::Rest(n) => {
-                if n.len() > 0 {
+                if !n.is_empty() {
                     let rest = if i < segs.len() {
                         segs[i..].join("/")
                     } else {
@@ -437,7 +437,7 @@ fn more_specific(a: &Route, b: &Route) -> bool {
 }
 
 fn ends_in_rest(r: &Route) -> bool {
-    if r.segs.len() == 0 {
+    if r.segs.is_empty() {
         return false;
     }
     match &r.segs[r.segs.len() - 1] {
