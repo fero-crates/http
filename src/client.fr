@@ -227,8 +227,8 @@ pub struct Client {
 
 /// A consuming builder to configure a [`Client`], made by [`Client::builder`].
 ///
-/// Each method consumes `self` and returns the updated builder, matching
-/// `reqwest::ClientBuilder`; [`ClientBuilder::build`] builds the [`Client`].
+/// Each method consumes `self` and returns the updated builder;
+/// [`ClientBuilder::build`] builds the [`Client`].
 #[derive(Clone)]
 pub struct ClientBuilder {
     timeout: Option<Duration>,

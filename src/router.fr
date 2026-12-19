@@ -44,8 +44,8 @@ struct Route {
     handler: BoxHandler,
 }
 
-/// A request router: picks the handler of a request by its method, host
-/// and path (as Go 1.22's `http.ServeMux`).
+/// A request router: picks the handler of a request by its method, host,
+/// and path.
 ///
 /// Each route has a pattern `[METHOD ][HOST]/PATH`:
 ///

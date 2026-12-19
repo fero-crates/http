@@ -1175,11 +1175,10 @@ impl Debug for Request {
 /// [`Response::with_version`] consume `self` and return the modified
 /// response for chaining.
 ///
-/// Unlike the `http` crate's `Response<T>`, it has no type parameter: its
-/// body is a [`Body`]. The methods that read the body
-/// ([`Response::text`], [`Response::bytes`], [`Response::json`]) take the
-/// response by value, as reqwest's do. A client's connection goes back to
-/// its pool only when the body has been read to the end.
+/// Its body is a [`Body`]. The methods that read the body
+/// ([`Response::text`], [`Response::bytes`], [`Response::json`]) consume the
+/// response by value. A client's connection goes back to its pool only when
+/// the body has been read to the end.
 pub struct Response {
     pub(crate) status: StatusCode,
     pub(crate) version: Version,
@@ -1458,10 +1457,8 @@ impl Debug for Response {
     }
 }
 
-/// The kind of an [`Error`], returned by [`Error::kind`].
-///
-/// reqwest has no such type, only the `is_*` methods of its error; they
-/// are here too ([`Error::is_timeout`] and the like).
+/// The kind of an [`Error`], returned by [`Error::kind`] (or checked with
+/// the `is_*` predicates such as [`Error::is_timeout`]).
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Hash)]
 pub enum ErrorKind {
     /// The request could not be built: a bad URL, an unsupported scheme, or
@@ -1498,8 +1495,8 @@ pub(crate) enum Cause {
 /// The error type of the HTTP client and of reading a message's body.
 ///
 /// Its [`ErrorKind`] tells what failed ([`Error::kind`], or the `is_*`
-/// methods as reqwest's). Displayed, it shows a message and, when known,
-/// the URL of the request.
+/// helper methods). Displayed, it shows a message and, when known, the URL
+/// of the request.
 ///
 /// An `io::Error` converts to an `Error` (of kind [`ErrorKind::Io`], or
 /// [`ErrorKind::Timeout`] for a timeout), and an `Error` to an
