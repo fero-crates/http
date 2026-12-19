@@ -2,10 +2,16 @@
 // localhost (keep-alive, chunked bodies, redirects, JSON, errors, HTTPS,
 // and both `async |req| { ... }` and `|req| async move { ... }` handlers).
 
-use std::{io::{self, AsyncRead, ReadBuf}, pin::Pin, sync::{
+use std::{
+    io::{self, AsyncRead, ReadBuf},
+    pin::Pin,
+    sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
-    }, task::{self, Context, Poll, block_on}};
+    },
+    task::{self, Context, Poll, block_on},
+};
+
 use http::{self, Body, Client, Method, Request, Response, Router, Server, StatusCode};
 use serde::{Deserialize, Serialize};
 use tls::{Certificate, Identity, TlsAcceptor};
@@ -66,7 +72,9 @@ fn server_and_client_over_localhost() {
             Response::from_string("hello fero")
         });
         r.route("GET /users/{id}", async |req: Request| {
-            Response::from_string(format!("user {} {}", req.path_value("id").unwrap(), req.method()))
+            Response::from_string(
+                format!("user {} {}", req.path_value("id").unwrap(), req.method()),
+            )
         });
         r.route("/files/{path...}", async |req: Request| {
             Response::from_string(format!("files {}", req.path_value("path").unwrap()))
@@ -84,7 +92,7 @@ fn server_and_client_over_localhost() {
         r.route("POST /form", |mut req: Request| async move {
             let mut s = String::new();
             for (k, v) in req.form().await.unwrap() {
-                s.push_str(format!("{}={} ", k, v).as_str());
+                std::fmt::write(&mut s, format_args!("{}={} ", k, v)).unwrap();
             }
             Response::from_string(s.trim_end().to_string())
         });
@@ -96,7 +104,7 @@ fn server_and_client_over_localhost() {
         r.route("/q", async |req: Request| {
             let mut s = String::new();
             for (k, v) in req.query_pairs() {
-                s.push_str(format!("{}={}", k, v).as_str());
+                std::fmt::write(&mut s, format_args!("{}={}", k, v)).unwrap();
             }
             Response::from_string(s)
         });
@@ -290,7 +298,8 @@ fn server_and_client_over_localhost() {
 }
 
 // Tests both `async |req| { ... }` and `|req| async move { ... }` directly on
-// Server::serve, plus Router::not_found / fallback and top-level http::get/post.
+// Server::serve, plus Router::not_found / fallback and top-level
+// http::get/post.
 #[test]
 fn handler_styles_and_router_unit() {
     block_on(async {
@@ -304,7 +313,10 @@ fn handler_styles_and_router_unit() {
                 Response::from_string("new-user")
             })
             .not_found(async |req: Request| {
-                Response::error(StatusCode::NOT_FOUND, format!("missing {}", req.path()).as_str())
+                Response::error(
+                    StatusCode::NOT_FOUND,
+                    format!("missing {}", req.path()).as_str(),
+                )
             });
 
         let req1 = Request::new(
@@ -327,7 +339,8 @@ fn handler_styles_and_router_unit() {
         assert_eq!(resp3.status(), StatusCode::NOT_FOUND);
         assert_eq!(resp3.text().await.unwrap(), "missing /missing\n");
 
-        // 2. Server with `async |req| { ... }` closure + http::get / http::post.
+        // 2. Server with `async |req| { ... }` closure + http::get /
+        //    http::post.
         let srv1 = Server::bind("127.0.0.1:0").await.unwrap();
         let addr1 = srv1.local_addr();
         let s1 = srv1.clone();
@@ -335,7 +348,9 @@ fn handler_styles_and_router_unit() {
             s1.serve(async |req: Request| {
                 let mut req = req;
                 let body = req.text().await.unwrap();
-                Response::from_string(format!("async-closure:{}:{}:{}", req.method(), req.path(), body))
+                Response::from_string(
+                    format!("async-closure:{}:{}:{}", req.method(), req.path(), body),
+                )
             })
             .await
             .unwrap();
@@ -355,13 +370,15 @@ fn handler_styles_and_router_unit() {
         srv1.close();
         h1.await.unwrap();
 
-        // 3. Server with `|req| async move { ... }` closure + unread body draining.
+        // 3. Server with `|req| async move { ... }` closure + unread body
+        //    draining.
         let srv2 = Server::bind("127.0.0.1:0").await.unwrap();
         let addr2 = srv2.local_addr();
         let s2 = srv2.clone();
         let h2 = task::spawn(async move {
             s2.serve(|req: Request| async move {
-                // Intentionally ignore req's body to exercise keep-alive draining.
+                // Intentionally ignore req's body to exercise keep-alive
+                // draining.
                 Response::from_string(format!("block:{}", req.path()))
             })
             .await

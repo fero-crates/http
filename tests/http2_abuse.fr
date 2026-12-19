@@ -3,10 +3,17 @@
 // Reset"), and a peer that does not read what the server answers (PING
 // acks) is sent GOAWAY instead of making the queue grow without end.
 
-use std::{io::{AsyncReadExt, AsyncWriteExt}, net::TcpStream, sync::{
+use std::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::TcpStream,
+    sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
-    }, task::{self, block_on}, time::{self, Duration}};
+    },
+    task::{self, block_on},
+    time::{self, Duration},
+};
+
 use http::{Protocols, Request, Response, Server};
 
 fn frame(kind: u8, flags: u8, stream: u32, payload: &[u8]) -> Vec<u8> {
@@ -45,7 +52,7 @@ fn reset_streams_do_not_pile_up_handlers() {
         let most = Arc::new(AtomicUsize::new(0));
         let server = h2c().await;
         let port = server.local_addr().port();
-        let running_bg = running.clone();
+        let running_bg = running;
         let most_bg = most.clone();
         task::spawn(async move {
             let _ = server
@@ -65,7 +72,8 @@ fn reset_streams_do_not_pile_up_handlers() {
                 .await;
         });
         let mut s = connect(port).await;
-        // GET / (static table: :method GET, :scheme http, :path /; :authority "a").
+        // GET / (static table: :method GET, :scheme http, :path /; :authority
+        // "a").
         let block = [0x82u8, 0x86, 0x84, 0x41, 0x01, b'a'];
         let mut out: Vec<u8> = Vec::new();
         let mut id = 1u32;

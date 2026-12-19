@@ -3,9 +3,10 @@
 // request is answered.
 
 use std::task::{self, block_on};
+
 use http::{Client, Protocols, Request, Response, Server};
 
-async fn serve(server: Server) -> u16 {
+fn serve(server: Server) -> u16 {
     let port = server.local_addr().port();
     task::spawn(async move {
         let _ = server
@@ -27,7 +28,7 @@ async fn serve(server: Server) -> u16 {
 #[test]
 fn http1_panic_closes_the_connection() {
     block_on(async {
-        let port = serve(Server::bind("127.0.0.1:0").await.unwrap()).await;
+        let port = serve(Server::bind("127.0.0.1:0").await.unwrap());
         let c = Client::new();
         let base = format!("http://127.0.0.1:{}", port);
         assert!(c.get(format!("{}/boom", base).as_str()).send().await.is_err());
@@ -57,7 +58,7 @@ fn http2_panic_resets_the_stream() {
     block_on(async {
         let mut p = Protocols::default();
         p.set_unencrypted_http2(true);
-        let port = serve(Server::bind("127.0.0.1:0").await.unwrap().protocols(p)).await;
+        let port = serve(Server::bind("127.0.0.1:0").await.unwrap().protocols(p));
         let c = Client::builder().http2_prior_knowledge().build().unwrap();
         let base = format!("http://127.0.0.1:{}", port);
         assert_eq!(c.get(format!("{}/ok", base).as_str())

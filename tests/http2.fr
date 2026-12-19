@@ -3,11 +3,19 @@
 // bodies, timeouts; and frames written by hand to the server, which must
 // answer bad ones as RFC 9113 says.
 
-use std::{io::{self, AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf}, net::TcpStream, pin::Pin, sync::{Arc, Mutex}, task::{self, Context, Poll, block_on}, time::{self, Duration}};
+use std::{
+    io::{self, AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf},
+    net::TcpStream,
+    pin::Pin,
+    sync::{Arc, Mutex},
+    task::{self, Context, Poll, block_on},
+    time::{self, Duration},
+};
+
 use http::{
-        Body, Client, ClientBuilder, Protocols, Request, Response, Server, StatusCode, Version,
-        hpack::{Decoder, Encoder, HeaderField},
-    };
+    Body, Client, ClientBuilder, Protocols, Request, Response, Server, StatusCode, Version,
+    hpack::{Decoder, Encoder, HeaderField},
+};
 use tls::{Certificate, Identity, TlsAcceptor};
 
 struct MemReader {
@@ -91,7 +99,7 @@ impl Seen {
     }
 }
 
-async fn start(server: Server, seen: Arc<Seen>) -> u16 {
+fn start(server: Server, seen: Arc<Seen>) -> u16 {
     let port = server.local_addr().port();
     task::spawn(async move {
         let _ = server
@@ -129,7 +137,7 @@ async fn h2c_server() -> Server {
 fn over_tls_and_prior_knowledge() {
     block_on(async {
         let seen = Seen::new();
-        let tls_port = start(tls_server().await, seen.clone()).await;
+        let tls_port = start(tls_server().await, seen.clone());
         let c = tls_client().build().unwrap();
         let base = format!("https://localhost:{}", tls_port);
 
@@ -181,7 +189,7 @@ fn over_tls_and_prior_knowledge() {
         // A server speaking HTTP/1.1 only: the client follows.
         let mut p1 = Protocols::new();
         p1.set_http1(true);
-        let h1_port = start(tls_server().await.protocols(p1), seen.clone()).await;
+        let h1_port = start(tls_server().await.protocols(p1), seen.clone());
         let r = c
             .get(format!("https://localhost:{}/c", h1_port).as_str())
             .send()
@@ -190,7 +198,7 @@ fn over_tls_and_prior_knowledge() {
         assert_eq!(r.version(), Version::HTTP_11);
 
         // Prior knowledge without TLS; the same server answers HTTP/1.1 too.
-        let pk_port = start(h2c_server().await, seen.clone()).await;
+        let pk_port = start(h2c_server().await, seen.clone());
         let pk = Client::builder().http2_prior_knowledge().build().unwrap();
         let r = pk
             .get(format!("http://127.0.0.1:{}/d", pk_port).as_str())
@@ -212,7 +220,7 @@ fn over_tls_and_prior_knowledge() {
 fn many_streams_one_connection() {
     block_on(async {
         let seen = Seen::new();
-        let port = start(tls_server().await, seen.clone()).await;
+        let port = start(tls_server().await, seen.clone());
         let c = tls_client().build().unwrap();
         // (The connection first: then every request finds it.)
         let first = c
@@ -250,11 +258,13 @@ fn many_streams_one_connection() {
 fn big_bodies_and_timeouts() {
     block_on(async {
         let seen = Seen::new();
-        let port = start(h2c_server().await, seen.clone()).await;
+        let port = start(h2c_server().await, seen.clone());
         let c = Client::builder().http2_prior_knowledge().build().unwrap();
         let base = format!("http://127.0.0.1:{}", port);
         // Past every window both ways (streamed back without a length).
-        let up: Vec<u8> = (0..5000000).map(|i: i32| -> u8 { (i % 251) as u8 }).collect();
+        let up: Vec<u8> = (0..5000000)
+            .map(|i: i32| -> u8 { (i % 251) as u8 })
+            .collect();
         let r = c
             .post(format!("{}/echo", base).as_str())
             .body(up.clone())
@@ -367,7 +377,7 @@ fn block(fields: &[(&str, &str)]) -> Vec<u8> {
 fn frames_by_hand() {
     block_on(async {
         let seen = Seen::new();
-        let port = start(h2c_server().await, seen).await;
+        let port = start(h2c_server().await, seen);
         let get = [
             (":method", "GET"),
             (":scheme", "http"),
@@ -407,8 +417,18 @@ fn frames_by_hand() {
         // Malformed requests: the stream reset (PROTOCOL_ERROR), the
         // connection kept.
         let bads: [&[(&str, &str)]; 4] = [
-            &[(":method", "GET"), (":scheme", "http"), (":path", "/"), ("Upper", "x")],
-            &[(":method", "GET"), (":scheme", "http"), ("a", "b"), (":path", "/")],
+            &[
+                (":method", "GET"),
+                (":scheme", "http"),
+                (":path", "/"),
+                ("Upper", "x"),
+            ],
+            &[
+                (":method", "GET"),
+                (":scheme", "http"),
+                ("a", "b"),
+                (":path", "/"),
+            ],
             &[
                 (":method", "GET"),
                 (":scheme", "http"),
