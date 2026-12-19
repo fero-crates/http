@@ -1,0 +1,133 @@
+use std::{
+    bench::{Bencher, black_box},
+    task::block_on,
+};
+
+use http::{
+    HeaderMap, Method, Request, Response, Router, StatusCode,
+    hpack::{Decoder, Encoder, HeaderField},
+};
+use url::Url;
+
+fn sample_headers() -> Vec<HeaderField> {
+    vec![
+        HeaderField::new(":method", "GET"),
+        HeaderField::new(":scheme", "https"),
+        HeaderField::new(":authority", "api.example.com"),
+        HeaderField::new(":path", "/v1/projects/42/items?limit=50&offset=100"),
+        HeaderField::new("accept", "application/json"),
+        HeaderField::new("accept-encoding", "gzip, deflate"),
+        HeaderField::new("user-agent", "fero-http/0.1"),
+        HeaderField::new("cache-control", "no-cache"),
+        HeaderField::new("x-request-id", "req-0192837465abcdef"),
+        HeaderField::new("x-forwarded-for", "203.0.113.42"),
+    ]
+}
+
+#[bench]
+fn hpack_encode_headers(b: &mut Bencher) {
+    let fields = sample_headers();
+    let raw_bytes: usize = fields.iter().map(|f| f.name.len() + f.value.len()).sum();
+    let mut buf: Vec<u8> = Vec::with_capacity(256);
+
+    b.set_bytes(raw_bytes as u64);
+    b.iter(|| {
+        let mut enc = Encoder::new();
+        buf.clear();
+        for f in fields.iter() {
+            enc.write_field(&mut buf, black_box(f));
+        }
+        black_box(buf.len())
+    });
+}
+
+#[bench]
+fn hpack_decode_headers(b: &mut Bencher) {
+    let fields = sample_headers();
+    let mut enc = Encoder::new();
+    let mut encoded: Vec<u8> = Vec::new();
+    for f in fields.iter() {
+        enc.write_field(&mut encoded, f);
+    }
+
+    b.set_bytes(encoded.len() as u64);
+    b.iter(|| {
+        let mut dec = Decoder::new(4096);
+        let decoded = dec.decode_full(black_box(encoded.as_slice())).unwrap();
+        black_box(decoded.len())
+    });
+}
+
+#[bench]
+fn header_map_insert_and_lookup(b: &mut Bencher) {
+    let pairs: [(&str, &str); 8] = [
+        ("Host", "api.example.com"),
+        ("User-Agent", "fero-http/0.1"),
+        ("Accept", "application/json"),
+        ("Accept-Encoding", "gzip, deflate"),
+        ("Content-Type", "application/json; charset=utf-8"),
+        ("Content-Length", "1024"),
+        ("Cache-Control", "no-store"),
+        ("X-Request-Id", "req-0192837465abcdef"),
+    ];
+    let raw_bytes: usize = pairs.iter().map(|(k, v)| k.len() + v.len()).sum();
+
+    b.set_bytes(raw_bytes as u64);
+    b.iter(|| {
+        let mut map = HeaderMap::new();
+        for (k, v) in pairs.iter() {
+            map.insert(black_box(*k), black_box(*v));
+        }
+        let found = map.get("content-type").unwrap().len()
+            + map.get("X-REQUEST-ID").unwrap().len()
+            + map.get("host").unwrap().len();
+        black_box(found)
+    });
+}
+
+#[bench]
+fn router_dispatch_param(b: &mut Bencher) {
+    let mut router = Router::new();
+    router.route("GET /health", async |_req: Request| {
+        Response::new(StatusCode::OK)
+    });
+    router.route("GET /api/v1/users", async |_req: Request| {
+        Response::new(StatusCode::OK)
+    });
+    router.route("GET /api/v1/users/{id}", async |req: Request| {
+        let id = req.path_value("id").unwrap_or("");
+        Response::from_string(id.to_string())
+    });
+    router.route("POST /api/v1/users/{id}/tokens", async |_req: Request| {
+        Response::new(StatusCode::CREATED)
+    });
+    router.route("GET /api/v1/projects/{org}/{repo}", async |req: Request| {
+        let repo = req.path_value("repo").unwrap_or("");
+        Response::from_string(repo.to_string())
+    });
+    router.route("/static/{path...}", async |_req: Request| {
+        Response::new(StatusCode::OK)
+    });
+
+    let url = Url::parse("https://api.example.com/api/v1/projects/fero/http?page=2").unwrap();
+
+    b.iter(|| {
+        let req = Request::new(Method::GET, black_box(url.clone()));
+        let resp = block_on(router.handle(req));
+        black_box(resp.status().as_u16())
+    });
+}
+
+#[bench]
+fn response_build_and_read_4k(b: &mut Bencher) {
+    let payload = "fero-http-response-payload-line-0123456789abcdef\n".repeat(84);
+    b.set_bytes(payload.len() as u64);
+    b.iter(|| {
+        let resp = Response::from_bytes(black_box(payload.as_bytes().to_vec()))
+            .with_status(StatusCode::OK)
+            .with_header("Content-Type", "text/plain; charset=utf-8")
+            .with_header("Cache-Control", "max-age=60");
+        let body = block_on(resp.bytes()).unwrap();
+        black_box(body.len())
+    });
+}
