@@ -5,7 +5,15 @@
 // never finishes the TLS handshake. And the server's read timeout is a
 // deadline.
 
-use std::{future::Future, io::{self, AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf}, net::{TcpListener, TcpStream}, pin::Pin, task::{self, Context, JoinHandle, Poll, block_on}, time::{self, Duration, Instant, Sleep}};
+use std::{
+    future::Future,
+    io::{self, AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf},
+    net::{TcpListener, TcpStream},
+    pin::Pin,
+    task::{self, Context, JoinHandle, Poll, block_on},
+    time::{self, Duration, Instant, Sleep},
+};
+
 use http::{Body, Client, Protocols, Request, Response, Server};
 
 // A body of n bytes, one every 20 ms.

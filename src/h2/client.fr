@@ -29,7 +29,7 @@ const IDLE: u64 = 90;
 
 #[derive(Clone)]
 pub(crate) struct ClientConn {
-    pub key: String,
+    pub(crate) key: String,
     c: Arc<Core>,
 }
 
@@ -116,20 +116,14 @@ fn on_headers(c: &Arc<Core>, id: u32, fields: Vec<HeaderField>, end: bool) -> Re
                     return Err(H2Error::Stream(id, h2::PROTOCOL_ERROR));
                 }
                 if f.is_pseudo() {
-                    status = match f.value.parse::<u16>() {
-                        Ok(n) => Some(n),
-                        Err(_) => None,
-                    };
+                    status = f.value.parse::<u16>().ok();
                     if status.is_none() {
                         return Err(H2Error::Stream(id, h2::PROTOCOL_ERROR));
                     }
                 } else {
                     regular = true;
                     if f.name.as_str() == "content-length" {
-                        want = match f.value.trim().parse::<u64>() {
-                            Ok(n) => Some(n),
-                            Err(_) => None,
-                        };
+                        want = f.value.trim().parse::<u64>().ok();
                         if want.is_none() {
                             return Err(H2Error::Stream(id, h2::PROTOCOL_ERROR));
                         }
@@ -171,19 +165,19 @@ fn on_headers(c: &Arc<Core>, id: u32, fields: Vec<HeaderField>, end: bool) -> Re
 
 impl ClientConn {
     /// Whether this connection may take another request.
-    pub fn usable(&self) -> bool {
+    pub(crate) fn usable(&self) -> bool {
         let state = self.c.mu.lock().unwrap();
         state.refuses().is_none()
     }
 
     /// Whether this connection is closed for good.
-    pub fn dead(&self) -> bool {
+    pub(crate) fn dead(&self) -> bool {
         let state = self.c.mu.lock().unwrap();
         state.dead.is_some()
     }
 
     /// Closes the connection if no stream is open on it (sending GOAWAY first).
-    pub fn close_if_idle(&self) {
+    pub(crate) fn close_if_idle(&self) {
         let idle = {
             let state = self.c.mu.lock().unwrap();
             state.streams.is_empty() && state.dead.is_none()
@@ -196,17 +190,17 @@ impl ClientConn {
 
     /// Sends `req` (with `defaults` and `req.headers`) and resolves once the
     /// response headers arrive.
-    pub async fn round_trip(
+    pub(crate) async fn round_trip(
         &self,
         req: &mut Request,
         url: &Url,
         defaults: &HeaderMap,
         deadline: Option<Instant>,
     ) -> Result<Response, TripError> {
-        let authority = match req.headers.get("host") {
-            Some(h) => h.to_string(),
-            None => authority_of(url),
-        };
+        let authority = req
+            .headers
+            .get("host")
+            .map_or_else(|| authority_of(url), |h| h.to_string());
         let mut fields: Vec<HeaderField> = Vec::new();
         fields.push(HeaderField::new(":method", req.method.as_str()));
         fields.push(HeaderField::new(":scheme", url.scheme()));
@@ -286,10 +280,7 @@ async fn wait_head(
     st: &Arc<Stream>,
     deadline: Option<Instant>,
 ) -> Result<(Vec<HeaderField>, Option<u64>, bool), TripError> {
-    let mut sleep = match deadline {
-        Some(d) => Some(sleep_until(d)),
-        None => None,
-    };
+    let mut sleep = deadline.map(sleep_until);
     poll_fn(|cx: &mut std::task::Context| {
         let mut wakers: Vec<Waker> = Vec::new();
         let mut should_poll_sleep = false;
@@ -300,19 +291,16 @@ async fn wait_head(
                 Some(Ok((head, sg.want_len, sg.recv_end)))
             } else if sg.reset.is_some() || state.dead.is_some() {
                 let r = sg.reset;
-                let why = match &state.dead {
-                    Some(d) => d.clone(),
-                    None => String::new(),
-                };
+                let why = state.dead.as_ref().map_or_else(String::new, |d| d.clone());
                 if r == Some(h2::REFUSED_STREAM) {
                     Some(Err(TripError::Refused("stream refused".to_string())))
                 } else {
-                    let msg = match r {
-                        Some(code) => {
+                    let msg = r.map_or_else(
+                        || format!("http2: {}", why),
+                        |code| {
                             format!("http2: stream reset by the server ({})", h2::code_name(code))
-                        }
-                        None => format!("http2: {}", why),
-                    };
+                        },
+                    );
                     Some(Err(TripError::Io(io::Error::new(
                         io::ErrorKind::ConnectionReset,
                         msg,

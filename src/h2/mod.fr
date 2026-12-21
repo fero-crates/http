@@ -146,17 +146,17 @@ pub(crate) fn timed_out() -> io::Error {
 }
 
 pub(crate) struct Frame {
-    pub kind: u8,
-    pub flags: u8,
-    pub stream: u32,
+    pub(crate) kind: u8,
+    pub(crate) flags: u8,
+    pub(crate) stream: u32,
     // (Without padding and HEADERS' priority fields.)
-    pub payload: Vec<u8>,
+    pub(crate) payload: Vec<u8>,
     // The payload's length as sent: what DATA counts against windows.
-    pub flow: usize,
+    pub(crate) flow: usize,
 }
 
 impl Frame {
-    pub fn has(&self, flag: u8) -> bool {
+    pub(crate) fn has(&self, flag: u8) -> bool {
         self.flags & flag != 0
     }
 }
@@ -407,27 +407,27 @@ async fn read_frame<R: AsyncRead + Unpin>(
 /// `.await`): `Core::hmu` -> `Core::mu` -> `Stream::mu` -> `Core::tx`.
 pub(crate) struct StreamState {
     // Received data not read yet, and whether END_STREAM came.
-    pub buf: Vec<u8>,
-    pub pos: usize,
-    pub recv_end: bool,
+    pub(crate) buf: Vec<u8>,
+    pub(crate) pos: usize,
+    pub(crate) recv_end: bool,
     // What the peer may still send, and what was read and not yet given
     // back by WINDOW_UPDATE.
-    pub recv_window: i64,
-    pub recv_unacked: i64,
+    pub(crate) recv_window: i64,
+    pub(crate) recv_unacked: i64,
     // Content-Length of what is received, and the bytes so far.
-    pub want_len: Option<u64>,
-    pub got_len: u64,
+    pub(crate) want_len: Option<u64>,
+    pub(crate) got_len: u64,
     // What this side may still send; whether END_STREAM went.
-    pub send_window: i64,
-    pub sent_end: bool,
+    pub(crate) send_window: i64,
+    pub(crate) sent_end: bool,
     // RST_STREAM sent or received: its code.
-    pub reset: Option<u32>,
+    pub(crate) reset: Option<u32>,
     // (Client) the response's head when it comes (1xx heads skipped).
-    pub head: Option<Vec<HeaderField>>,
+    pub(crate) head: Option<Vec<HeaderField>>,
     // Wakers for async tasks waiting on this stream.
-    pub read_waker: Option<Waker>,
-    pub head_waker: Option<Waker>,
-    pub send_waker: Option<Waker>,
+    pub(crate) read_waker: Option<Waker>,
+    pub(crate) head_waker: Option<Waker>,
+    pub(crate) send_waker: Option<Waker>,
 }
 
 impl StreamState {
@@ -446,36 +446,36 @@ impl StreamState {
 
 /// A stream's shared handle.
 pub(crate) struct Stream {
-    pub id: u32,
-    pub mu: Mutex<StreamState>,
+    pub(crate) id: u32,
+    pub(crate) mu: Mutex<StreamState>,
 }
 
 /// Connection-level mutable state protected by `Core::mu`.
 pub(crate) struct ConnState {
-    pub streams: HashMap<u32, Arc<Stream>>,
+    pub(crate) streams: HashMap<u32, Arc<Stream>>,
     // Connection windows: what this side may send, what the peer may.
-    pub send_window: i64,
-    pub recv_window: i64,
-    pub recv_unacked: i64,
+    pub(crate) send_window: i64,
+    pub(crate) recv_window: i64,
+    pub(crate) recv_unacked: i64,
     // The peer's settings.
-    pub peer_stream_window: i64,
-    pub peer_max_frame: usize,
-    pub peer_max_streams: u32,
-    pub peer_max_header_list: usize,
+    pub(crate) peer_stream_window: i64,
+    pub(crate) peer_max_frame: usize,
+    pub(crate) peer_max_streams: u32,
+    pub(crate) peer_max_header_list: usize,
     // Why the connection is gone (None: it is not).
-    pub dead: Option<String>,
+    pub(crate) dead: Option<String>,
     // A GOAWAY received: the last stream the peer will answer.
-    pub goaway: Option<u32>,
-    pub goaway_sent: bool,
+    pub(crate) goaway: Option<u32>,
+    pub(crate) goaway_sent: bool,
     // The highest stream id the peer opened (server) or this side did (client).
-    pub last_id: u32,
+    pub(crate) last_id: u32,
     // When the last stream ended (for the idle timeout).
-    pub idle_since: Instant,
+    pub(crate) idle_since: Instant,
     // (Server) handlers running: a stream the peer reset leaves the table
     // while its handler goes on, so new streams are limited by this too.
-    pub handlers: u32,
+    pub(crate) handlers: u32,
     // Tasks waiting for connection-level send window to become positive.
-    pub conn_send_waiters: Vec<Waker>,
+    pub(crate) conn_send_waiters: Vec<Waker>,
 }
 
 impl ConnState {
@@ -504,15 +504,15 @@ impl ConnState {
 }
 
 pub(crate) struct Settings {
-    pub stream_window: u32,
-    pub conn_window: u32,
-    pub max_streams: u32,
-    pub max_header_bytes: usize,
+    pub(crate) stream_window: u32,
+    pub(crate) conn_window: u32,
+    pub(crate) max_streams: u32,
+    pub(crate) max_header_bytes: usize,
 }
 
 /// Shared connection state (one `Arc<Core>` per HTTP/2 connection).
 pub(crate) struct Core {
-    pub mu: Mutex<ConnState>,
+    pub(crate) mu: Mutex<ConnState>,
     // HPACK encoder lock (acquired before `mu` whenever both are needed).
     hmu: Mutex<Encoder>,
     // Leaf lock for queuing outgoing bytes to the writer task.
@@ -522,11 +522,11 @@ pub(crate) struct Core {
     closed: AtomicBool,
     close_notify: Notify,
     // Immutable connection configuration.
-    pub my_stream_window: i64,
-    pub my_conn_window: i64,
-    pub my_max_frame: usize,
-    pub max_header_bytes: usize,
-    pub server: bool,
+    pub(crate) my_stream_window: i64,
+    pub(crate) my_conn_window: i64,
+    pub(crate) my_max_frame: usize,
+    pub(crate) max_header_bytes: usize,
+    pub(crate) server: bool,
 }
 
 pub(crate) fn initial_bytes(server: bool, s: &Settings) -> Vec<u8> {
@@ -758,10 +758,7 @@ impl Core {
         wakers: &mut Vec<Waker>,
     ) -> bool {
         sg.recv_end = true;
-        let ok = match sg.want_len {
-            Some(n) => n == sg.got_len,
-            None => true,
-        };
+        let ok = sg.want_len.map_or(true, |n| n == sg.got_len);
         self.retire_locked(state, st, sg);
         if let Some(w) = sg.read_waker.take() {
             wakers.push(w);
@@ -856,10 +853,7 @@ impl Core {
             return Ok(());
         }
         let mut at = 0usize;
-        let mut sleep = match deadline {
-            Some(d) => Some(sleep_until(d)),
-            None => None,
-        };
+        let mut sleep = deadline.map(sleep_until);
         loop {
             let n = poll_fn(|cx: &mut Context| {
                 let mut wakers: Vec<Waker> = Vec::new();
@@ -1345,10 +1339,9 @@ impl Core {
                 self.give_back_conn_locked(&mut state, pad);
             }
             sg.got_len += f.payload.len() as u64;
-            let bad_len = match sg.want_len {
-                Some(n) => sg.got_len > n || (end && sg.got_len != n),
-                None => false,
-            };
+            let bad_len = sg
+                .want_len
+                .is_some_and(|n| sg.got_len > n || (end && sg.got_len != n));
             if bad_len {
                 self.give_back_conn_locked(&mut state, f.payload.len() as i64);
                 return Err(H2Error::Stream(f.stream, PROTOCOL_ERROR));
@@ -1462,13 +1455,12 @@ pub(crate) fn stream_error(state: &ConnState, sg: &StreamState) -> Option<io::Er
             format!("http2: {}", d),
         ));
     }
-    match sg.reset {
-        Some(c) => Some(io::Error::new(
+    sg.reset.map(|c| {
+        io::Error::new(
             io::ErrorKind::ConnectionReset,
             format!("http2: stream reset ({})", code_name(c)),
-        )),
-        None => None,
-    }
+        )
+    })
 }
 
 // Sleeps for `dur` unless the connection closes first (returns `false` on
@@ -1586,10 +1578,7 @@ impl BodyReader {
         BodyReader {
             c,
             st,
-            sleep: match deadline {
-                Some(d) => Some(sleep_until(d)),
-                None => None,
-            },
+            sleep: deadline.map(sleep_until),
             cancel_on_drop,
         }
     }

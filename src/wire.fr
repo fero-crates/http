@@ -19,10 +19,7 @@ use crate::{Body, HeaderMap, StatusCode, bytes_to_string_lossy, is_token};
 
 /// The deadline `d` from now (`None`: no deadline).
 pub(crate) fn after(d: Option<Duration>) -> Option<Instant> {
-    match d {
-        Some(x) => Some(Instant::now() + x),
-        None => None,
-    }
+    d.map(|x| Instant::now() + x)
 }
 
 fn timed_out() -> io::Error {
@@ -80,10 +77,7 @@ impl NetStream {
     pub(crate) fn alpn(&self) -> Option<Vec<u8>> {
         match self {
             NetStream::Plain(_) => None,
-            NetStream::Tls(s) => match s.alpn_protocol() {
-                Some(p) => Some(p.to_vec()),
-                None => None,
-            },
+            NetStream::Tls(s) => s.alpn_protocol().map(|p| p.to_vec()),
         }
     }
 
@@ -464,10 +458,7 @@ impl<R> LimitReader<R> {
     }
 
     pub(crate) fn with_deadline(mut self, dl: Option<Instant>) -> LimitReader<R> {
-        self.sleep = match dl {
-            Some(t) => Some(sleep_until(t)),
-            None => None,
-        };
+        self.sleep = dl.map(sleep_until);
         self
     }
 
@@ -765,10 +756,7 @@ impl<R> ChunkedReader<R> {
     }
 
     pub(crate) fn with_deadline(mut self, dl: Option<Instant>) -> ChunkedReader<R> {
-        self.sleep = match dl {
-            Some(t) => Some(sleep_until(t)),
-            None => None,
-        };
+        self.sleep = dl.map(sleep_until);
         self
     }
 
@@ -884,8 +872,7 @@ pub(crate) struct IncomingState<R> {
 /// Supports:
 /// - optional total deadline (`with_deadline`),
 /// - client keep-alive pool return on clean EOF (`with_on_done`),
-/// - server connection recovery on EOF or drop (`with_return_slot`) +
-///   `drain(limit)`.
+/// - server connection recovery on EOF or drop (`with_return_slot`) + `drain(limit)`.
 pub(crate) struct Incoming<R> {
     state: Option<IncomingState<R>>,
     done: bool,
@@ -938,10 +925,7 @@ impl<R> Incoming<R> {
     }
 
     pub(crate) fn with_deadline(mut self, dl: Option<Instant>) -> Incoming<R> {
-        self.sleep = match dl {
-            Some(t) => Some(sleep_until(t)),
-            None => None,
-        };
+        self.sleep = dl.map(sleep_until);
         self
     }
 
@@ -984,10 +968,7 @@ impl<R> Incoming<R> {
     pub(crate) fn into_inner(mut self) -> Option<R> {
         self.on_done = None;
         self.return_slot = None;
-        match self.state.take() {
-            Some(st) => Some(st.r),
-            None => None,
-        }
+        self.state.take().map(|st| st.r)
     }
 
     fn finish(&mut self) {
@@ -1263,8 +1244,7 @@ pub(crate) fn http_date(secs: u64) -> String {
 }
 
 pub(crate) fn now_date() -> String {
-    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
-        Ok(d) => http_date(d.as_secs()),
-        Err(_) => http_date(0),
-    }
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or_else(|_| http_date(0), |d| http_date(d.as_secs()))
 }

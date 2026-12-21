@@ -3,10 +3,17 @@
 // pool_idle_timeout or by close_idle_connections, and a request that fails
 // on a reused connection is sent again only if it is replayable (a POST the
 // server may have acted on is not).
-use std::{io::{AsyncReadExt, AsyncWriteExt}, net::{TcpListener, TcpStream}, sync::{
+use std::{
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
-    }, task::{self, JoinHandle, block_on}, time::{self, Duration}};
+    },
+    task::{self, JoinHandle, block_on},
+    time::{self, Duration},
+};
+
 use http::{self, Client};
 
 // A request's method and path, or None at the end of the stream.

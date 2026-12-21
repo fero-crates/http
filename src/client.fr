@@ -25,7 +25,7 @@ use crate::{
 ///
 /// The methods of [`Client`] (and the top-level [`get`] and [`post`] helpers)
 /// that take a URL take any of these.
-pub trait IntoUrl {
+pub(crate) trait IntoUrl {
     /// Converts the value to a `Url`.
     ///
     /// # Errors
@@ -133,10 +133,9 @@ impl Pool {
         let now = Instant::now();
         let mut i = 0;
         while i < self.idle.len() {
-            let expired = match self.idle[i].idle_timeout {
-                Some(limit) => now.duration_since(self.idle[i].idle_since) >= limit,
-                None => false,
-            };
+            let expired = self.idle[i]
+                .idle_timeout
+                .is_some_and(|limit| now.duration_since(self.idle[i].idle_since) >= limit);
             if expired {
                 out.push(self.idle.remove(i));
             } else {
@@ -545,10 +544,7 @@ impl Client {
         loop {
             let resp = self.send_once(&mut req, deadline).await?;
             let code = resp.status.as_u16();
-            let loc_opt = match resp.headers.get("location") {
-                Some(l) => Some(l.to_string()),
-                None => None,
-            };
+            let loc_opt = resp.headers.get("location").map(|l| l.to_string());
             if !(code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
                 || loc_opt.is_none()
                 || self.inner.max_redirects == 0
@@ -667,11 +663,7 @@ impl Client {
                     Some(c) => (c, true),
                     None => {
                         let net = self.connect(key.as_str(), &url, port, deadline).await?;
-                        let is_h2 = h2_ok
-                            && match net.alpn_protocol() {
-                                Some(p) => p == b"h2",
-                                None => false,
-                            };
+                        let is_h2 = h2_ok && net.alpn_protocol().is_some_and(|p| p == b"h2");
                         if is_h2 {
                             return self
                                 .start_and_trip_h2(net, key.as_str(), req, &url, deadline)

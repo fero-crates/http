@@ -339,8 +339,7 @@ fn handler_styles_and_router_unit() {
         assert_eq!(resp3.status(), StatusCode::NOT_FOUND);
         assert_eq!(resp3.text().await.unwrap(), "missing /missing\n");
 
-        // 2. Server with `async |req| { ... }` closure + http::get /
-        //    http::post.
+        // 2. Server with `async |req| { ... }` closure + http::get / http::post.
         let srv1 = Server::bind("127.0.0.1:0").await.unwrap();
         let addr1 = srv1.local_addr();
         let s1 = srv1.clone();
@@ -370,8 +369,7 @@ fn handler_styles_and_router_unit() {
         srv1.close();
         h1.await.unwrap();
 
-        // 3. Server with `|req| async move { ... }` closure + unread body
-        //    draining.
+        // 3. Server with `|req| async move { ... }` closure + unread body draining.
         let srv2 = Server::bind("127.0.0.1:0").await.unwrap();
         let addr2 = srv2.local_addr();
         let s2 = srv2.clone();

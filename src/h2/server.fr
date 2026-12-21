@@ -28,11 +28,11 @@ pub(crate) type BoxHandler =
 
 #[derive(Clone)]
 pub(crate) struct Config {
-    pub max_header_bytes: usize,
-    pub idle_timeout: Option<Duration>,
-    pub scheme: &'static str,
+    pub(crate) max_header_bytes: usize,
+    pub(crate) idle_timeout: Option<Duration>,
+    pub(crate) scheme: &'static str,
     // (Requests without :authority or Host.)
-    pub addr: String,
+    pub(crate) addr: String,
 }
 
 // The most streams a client may have open at once (Go's default).
@@ -330,10 +330,9 @@ fn request(
             }
             a
         }
-        None => match headers.get("host") {
-            Some(h) => h.to_string(),
-            None => cfg.addr.clone(),
-        },
+        None => headers
+            .get("host")
+            .map_or_else(|| cfg.addr.clone(), |h| h.to_string()),
     };
     let want = match headers.get("content-length") {
         Some(v) => match v.trim().parse::<u64>() {

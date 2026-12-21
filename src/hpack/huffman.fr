@@ -80,7 +80,7 @@ pub(crate) const START: [u16; 31] = [
 ];
 
 /// The length of s Huffman-coded, in bytes.
-pub fn encoded_len(s: &[u8]) -> usize {
+pub(crate) fn encoded_len(s: &[u8]) -> usize {
     let mut bits: usize = 0;
     for b in s.iter() {
         bits += LENS[*b as usize] as usize;
@@ -89,7 +89,7 @@ pub fn encoded_len(s: &[u8]) -> usize {
 }
 
 /// Appends s Huffman-coded to out (padded with the start of EOS: ones).
-pub fn encode(s: &[u8], out: &mut Vec<u8>) {
+pub(crate) fn encode(s: &[u8], out: &mut Vec<u8>) {
     let mut acc: u64 = 0;
     let mut n: u32 = 0;
     for b in s.iter() {
@@ -111,7 +111,7 @@ pub fn encode(s: &[u8], out: &mut Vec<u8>) {
 /// Appends the Huffman-coded s decoded to out; Err for a code that is
 /// not one, EOS, or padding longer than 7 bits or not all ones (RFC 7541
 /// 5.2).
-pub fn decode(s: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
+pub(crate) fn decode(s: &[u8], out: &mut Vec<u8>) -> Result<(), ()> {
     let mut code: u32 = 0;
     let mut len: usize = 0;
     for b in s.iter() {

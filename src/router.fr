@@ -49,18 +49,15 @@ struct Route {
 ///
 /// Each route has a pattern `[METHOD ][HOST]/PATH`:
 ///
-/// - A path segment `{name}` matches any one segment, and
-///   [`Request::path_value`] gives its value: `/users/{id}` matches `/users/7`,
-///   with `"7"` for `"id"`.
-/// - A last segment `{name...}` matches the rest of the path:
-///   `/files/{path...}` matches `/files/a/b.txt`, with `"a/b.txt"` for
-///   `"path"`.
+/// - A path segment `{name}` matches any one segment, and [`Request::path_value`] gives its value:
+///   `/users/{id}` matches `/users/7`, with `"7"` for `"id"`.
+/// - A last segment `{name...}` matches the rest of the path: `/files/{path...}` matches
+///   `/files/a/b.txt`, with `"a/b.txt"` for `"path"`.
 /// - A pattern ending in `/` matches every path under it (`/static/` matches
-///   `/static/css/main.css`; `/` matches every path); one ending in `/{$}`
-///   matches only the path itself (`/{$}` matches only `/`).
-/// - With a method, the route matches only requests with that method (`GET`
-///   matches `HEAD` requests too); with a host, only requests for that host
-///   (`example.com/`).
+///   `/static/css/main.css`; `/` matches every path); one ending in `/{$}` matches only the path
+///   itself (`/{$}` matches only `/`).
+/// - With a method, the route matches only requests with that method (`GET` matches `HEAD` requests
+///   too); with a host, only requests for that host (`example.com/`).
 ///
 /// When several patterns match a request, the most specific one wins: a
 /// pattern with a host beats one without; then, segment by segment, a
@@ -162,10 +159,10 @@ impl Router {
     pub async fn handle(&self, mut req: Request) -> Response {
         let path = req.path().to_string();
         let segs = split_path(path.as_str());
-        let host = match req.url().host_str() {
-            Some(h) => h.to_string(),
-            None => String::new(),
-        };
+        let host = req
+            .url()
+            .host_str()
+            .map_or_else(String::new, |h| h.to_string());
         let method = req.method().as_str().to_string();
         let mut best: Option<usize> = None;
         let mut path_matched = false;
@@ -207,10 +204,7 @@ impl Router {
         }
         // "/dir" when "/dir/" is a pattern and nothing more specific than a
         // subtree matches: redirect to "/dir/".
-        let subtree = match best {
-            Some(b) => ends_in_rest(&self.routes[b]),
-            None => true,
-        };
+        let subtree = best.map_or(true, |b| ends_in_rest(&self.routes[b]));
         if subtree && !path.ends_with('/') && self.would_match_dir(path.as_str(), host.as_str()) {
             let mut to = format!("{}/", path);
             if let Some(q) = req.query() {

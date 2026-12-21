@@ -413,10 +413,7 @@ impl Server {
         let scheme: &'static str = if self.tls.is_some() { "https" } else { "http" };
         let mut r = BufReader::new(net);
         if self.tls.is_some() {
-            let is_h2 = match r.get_ref().alpn_protocol() {
-                Some(p) => p == b"h2",
-                None => false,
-            };
+            let is_h2 = r.get_ref().alpn_protocol().is_some_and(|p| p == b"h2");
             if is_h2 && self.protocols.http2() {
                 let h2cfg = self.h2_config(scheme);
                 h2s::serve(r, false, h2cfg, remote, handler).await;

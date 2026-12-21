@@ -1,3 +1,5 @@
+#![deny(missing_docs)]
+
 //! Async HTTP/1.1 and HTTP/2 clients and servers.
 //!
 //! This crate provides HTTP message types ([`Request`], [`Response`],
@@ -1623,15 +1625,11 @@ impl From<io::Error> for Error {
 
 impl From<tls::Error> for Error {
     fn from(e: tls::Error) -> Error {
-        let timed = match std::error::Error::source(&e) {
-            Some(s) => match s.downcast_ref::<io::Error>() {
-                Some(ioe) => {
-                    ioe.kind() == io::ErrorKind::TimedOut || ioe.kind() == io::ErrorKind::WouldBlock
-                }
-                None => false,
-            },
-            None => false,
-        };
+        let timed = std::error::Error::source(&e).is_some_and(|s| {
+            s.downcast_ref::<io::Error>().is_some_and(|ioe| {
+                ioe.kind() == io::ErrorKind::TimedOut || ioe.kind() == io::ErrorKind::WouldBlock
+            })
+        });
         let kind = if timed {
             ErrorKind::Timeout
         } else {
