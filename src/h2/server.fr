@@ -166,9 +166,8 @@ fn on_headers(
             Some(st)
         }
     };
-    let st = match st_opt {
-        Some(s) => s,
-        None => return Ok(()),
+    let Some(st) = st_opt else {
+        return Ok(());
     };
     let guard = HandlerGuard { c: c.clone() };
     let mut req = match request(c, &st, cfg, fields, end) {
@@ -352,9 +351,8 @@ fn request(
         return Err(None);
     };
     let _ = scheme;
-    let url = match Url::for_request(cfg.scheme, host.as_str(), path_str) {
-        Ok(u) => u,
-        Err(_) => return Err(None),
+    let Ok(url) = Url::for_request(cfg.scheme, host.as_str(), path_str) else {
+        return Err(None);
     };
     let mut req = Request::new(method, url);
     req.target = target;

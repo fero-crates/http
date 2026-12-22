@@ -552,9 +552,8 @@ impl Client {
                 return Ok(resp);
             }
             let loc = loc_opt.unwrap();
-            let next = match req.url.join(loc.as_str()) {
-                Ok(u) => u,
-                Err(_) => return Ok(resp),
+            let Ok(next) = req.url.join(loc.as_str()) else {
+                return Ok(resp);
             };
             if redirects == self.inner.max_redirects {
                 return Err(Error::new(ErrorKind::Redirect, "too many redirects").with_url(next));
@@ -912,34 +911,29 @@ impl Client {
                 }
             }
         }
-        let tcp = match connected {
-            Some(s) => s,
-            None => {
-                return match last_err {
-                    Some(e) => {
-                        if e.kind() == io::ErrorKind::TimedOut {
-                            Err(Error::new(
-                                ErrorKind::Timeout,
-                                format!("connect to {} timed out", key),
-                            )
-                            .with_url(url.clone())
-                            .with_cause(Cause::Io(e)))
-                        } else {
-                            Err(Error::new(
-                                ErrorKind::Connect,
-                                format!("cannot connect to {}: {}", key, e),
-                            )
-                            .with_url(url.clone())
-                            .with_cause(Cause::Io(e)))
-                        }
+        let Some(tcp) = connected else {
+            return match last_err {
+                Some(e) => {
+                    if e.kind() == io::ErrorKind::TimedOut {
+                        Err(
+                            Error::new(ErrorKind::Timeout, format!("connect to {} timed out", key))
+                                .with_url(url.clone())
+                                .with_cause(Cause::Io(e)),
+                        )
+                    } else {
+                        Err(Error::new(
+                            ErrorKind::Connect,
+                            format!("cannot connect to {}: {}", key, e),
+                        )
+                        .with_url(url.clone())
+                        .with_cause(Cause::Io(e)))
                     }
-                    None => Err(Error::new(
-                        ErrorKind::Connect,
-                        format!("no addresses for {}", key),
-                    )
-                    .with_url(url.clone())),
-                };
-            }
+                }
+                None => Err(
+                    Error::new(ErrorKind::Connect, format!("no addresses for {}", key))
+                        .with_url(url.clone()),
+                ),
+            };
         };
         let _ = tcp.set_nodelay(true);
         if url.scheme() == "https" {
@@ -1145,9 +1139,8 @@ fn parse_status_line(line: &str) -> Option<(Version, u16)> {
     if rest.len() < 3 {
         return None;
     }
-    let code = match rest[0..3].parse::<u16>() {
-        Ok(c) => c,
-        Err(_) => return None,
+    let Ok(code) = rest[0..3].parse::<u16>() else {
+        return None;
     };
     if code < 100 || (rest.len() > 3 && rest.as_bytes()[3] != b' ') {
         return None;

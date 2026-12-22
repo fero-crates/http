@@ -292,9 +292,8 @@ fn parse_header_line<'a>(line: &'a str) -> Result<(&'a str, &'a str), HeadError>
             "obsolete header line folding",
         ));
     }
-    let colon = match line.find(':') {
-        Some(i) => i,
-        None => return Err(refused(StatusCode::BAD_REQUEST, "malformed header line")),
+    let Some(colon) = line.find(':') else {
+        return Err(refused(StatusCode::BAD_REQUEST, "malformed header line"));
     };
     let name = &line[0..colon];
     if name.is_empty() || !name.as_bytes().iter().all(|c| is_token(*c)) {
@@ -312,14 +311,11 @@ pub(crate) async fn read_headers<R: AsyncBufRead + Unpin>(
     let mut h = HeaderMap::new();
     let mut total = 0;
     loop {
-        let line = match read_line(r, max).await? {
-            Some(l) => l,
-            None => {
-                return Err(HeadError::Io(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "connection closed in the header",
-                )));
-            }
+        let Some(line) = read_line(r, max).await? else {
+            return Err(HeadError::Io(io::Error::new(
+                io::ErrorKind::UnexpectedEof,
+                "connection closed in the header",
+            )));
         };
         if line.is_empty() {
             return Ok(h);
@@ -342,9 +338,8 @@ pub(crate) async fn read_head<R: AsyncBufRead + Unpin>(
     r: &mut R,
     max_head: usize,
 ) -> Result<Option<(String, HeaderMap)>, HeadError> {
-    let line = match read_line(r, max_head).await? {
-        Some(l) => l,
-        None => return Ok(None),
+    let Some(line) = read_line(r, max_head).await? else {
+        return Ok(None);
     };
     let rem = max_head - line.len();
     let headers = read_headers(r, rem).await?;
@@ -377,11 +372,8 @@ pub(crate) fn framing(h: &HeaderMap) -> Result<(u8, u64), HeadError> {
         let mut n: Option<u64> = None;
         for v in all.iter() {
             for part in v.split(',') {
-                let x = match part.trim().parse::<u64>() {
-                    Ok(x) => x,
-                    Err(_) => {
-                        return Err(refused(StatusCode::BAD_REQUEST, "invalid Content-Length"));
-                    }
+                let Ok(x) = part.trim().parse::<u64>() else {
+                    return Err(refused(StatusCode::BAD_REQUEST, "invalid Content-Length"));
                 };
                 if let Some(y) = n {
                     if y != x {
@@ -519,12 +511,9 @@ impl<R: AsyncRead + Unpin> AsyncRead for LimitReader<R> {
         let mut errored: Option<io::Error> = None;
         let mut pending = false;
         {
-            let r = match &mut this.r {
-                Some(r) => r,
-                None => {
-                    this.done = true;
-                    return Poll::Ready(Ok(()));
-                }
+            let Some(r) = &mut this.r else {
+                this.done = true;
+                return Poll::Ready(Ok(()));
             };
             loop {
                 let want = if (buf.remaining() as u64) < this.remaining {
@@ -1049,12 +1038,9 @@ impl<R: AsyncBufRead + Unpin> AsyncRead for Incoming<R> {
         let mut errored: Option<io::Error> = None;
         let mut pending = false;
         {
-            let st = match &mut this.state {
-                Some(s) => s,
-                None => {
-                    this.done = true;
-                    return Poll::Ready(Ok(()));
-                }
+            let Some(st) = &mut this.state else {
+                this.done = true;
+                return Poll::Ready(Ok(()));
             };
             if st.mode == TO_CLOSE {
                 loop {

@@ -287,9 +287,8 @@ fn parse_pattern(pattern: &str, handler: BoxHandler) -> Route {
         method = Some(m.to_string());
         rest = rest[i..].trim_start();
     }
-    let slash = match rest.find('/') {
-        Some(i) => i,
-        None => fail("missing /"),
+    let Some(slash) = rest.find('/') else {
+        fail("missing /");
     };
     let host = if slash > 0 {
         Some(rest[0..slash].to_string())

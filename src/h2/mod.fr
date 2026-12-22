@@ -1191,9 +1191,8 @@ impl Core {
         if !state.known(id) {
             return Err(conn_err(PROTOCOL_ERROR, "WINDOW_UPDATE on an idle stream"));
         }
-        let st = match state.streams.get(&id).cloned() {
-            Some(s) => s,
-            None => return Ok(()),
+        let Some(st) = state.streams.get(&id).cloned() else {
+            return Ok(());
         };
         if inc == 0 {
             return Err(H2Error::Stream(id, PROTOCOL_ERROR));
@@ -1307,13 +1306,10 @@ impl Core {
             if !state.known(f.stream) {
                 return Err(conn_err(PROTOCOL_ERROR, "DATA on an idle stream"));
             }
-            let st = match state.streams.get(&f.stream).cloned() {
-                Some(s) => s,
-                None => {
-                    // A closed stream: its bytes go back at once.
-                    self.give_back_conn_locked(&mut state, flow);
-                    return Err(H2Error::Stream(f.stream, STREAM_CLOSED));
-                }
+            let Some(st) = state.streams.get(&f.stream).cloned() else {
+                // A closed stream: its bytes go back at once.
+                self.give_back_conn_locked(&mut state, flow);
+                return Err(H2Error::Stream(f.stream, STREAM_CLOSED));
             };
             let mut sg = st.mu.lock().unwrap();
             if sg.recv_end {

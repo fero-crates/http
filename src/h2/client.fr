@@ -79,17 +79,14 @@ fn on_headers(c: &Arc<Core>, id: u32, fields: Vec<HeaderField>, end: bool) -> Re
     let mut wakers: Vec<Waker> = Vec::new();
     let res = {
         let mut state = c.mu.lock().unwrap();
-        let st = match state.streams.get(&id).cloned() {
-            Some(s) => s,
-            None => {
-                if state.known(id) {
-                    return Err(H2Error::Stream(id, h2::STREAM_CLOSED));
-                }
-                return Err(H2Error::Conn(
-                    h2::PROTOCOL_ERROR,
-                    "HEADERS on a stream not opened".to_string(),
-                ));
+        let Some(st) = state.streams.get(&id).cloned() else {
+            if state.known(id) {
+                return Err(H2Error::Stream(id, h2::STREAM_CLOSED));
             }
+            return Err(H2Error::Conn(
+                h2::PROTOCOL_ERROR,
+                "HEADERS on a stream not opened".to_string(),
+            ));
         };
         let mut sg = st.mu.lock().unwrap();
         if sg.head.is_some() {
@@ -130,9 +127,8 @@ fn on_headers(c: &Arc<Core>, id: u32, fields: Vec<HeaderField>, end: bool) -> Re
                     }
                 }
             }
-            let code = match status {
-                Some(n) => n,
-                None => return Err(H2Error::Stream(id, h2::PROTOCOL_ERROR)),
+            let Some(code) = status else {
+                return Err(H2Error::Stream(id, h2::PROTOCOL_ERROR));
             };
             if code >= 100 && code < 200 {
                 // (1xx: another head follows.)

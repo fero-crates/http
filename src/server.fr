@@ -557,17 +557,14 @@ impl Server {
             } else {
                 Url::parse(target.as_str())
             };
-            let url = match url {
-                Ok(u) => u,
-                Err(_) => {
-                    reply_error(
-                        r.get_mut(),
-                        StatusCode::BAD_REQUEST,
-                        "malformed request target",
-                    )
-                    .await;
-                    break;
-                }
+            let Ok(url) = url else {
+                reply_error(
+                    r.get_mut(),
+                    StatusCode::BAD_REQUEST,
+                    "malformed request target",
+                )
+                .await;
+                break;
             };
             let has_body = !(mode == wire::LEN && len == 0);
             if headers.has_token("expect", "100-continue")
@@ -615,14 +612,13 @@ impl Server {
             // A handler that panics ends its connection, not the server (as
             // Go's server): catch both synchronous panics when constructing
             // the future and panics while polling it.
-            let fut =
-                match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (&*handler)(req))) {
-                    Ok(f) => f,
-                    Err(_) => break,
-                };
-            let mut resp = match (CatchUnwindFut { fut }).await {
-                Ok(resp) => resp,
-                Err(_) => break,
+            let Ok(fut) =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (&*handler)(req)))
+            else {
+                break;
+            };
+            let Ok(mut resp) = (CatchUnwindFut { fut }).await else {
+                break;
             };
             // Reclaim the connection reader; if the handler left part of the
             // request body unread, drain up to 256 KiB so keep-alive can reuse
@@ -631,9 +627,8 @@ impl Server {
                 Some(inner) => inner,
                 None => {
                     let s = slot.unwrap();
-                    let st = match s.lock().unwrap().take() {
-                        Some(st) => st,
-                        None => break,
+                    let Some(st) = s.lock().unwrap().take() else {
+                        break;
                     };
                     let mut inc = wire::Incoming::from_state(st).with_deadline(read_dl);
                     if !inc.is_done() && !inc.drain(256 * 1024).await {
@@ -677,9 +672,8 @@ fn parse_request_line(line: &str) -> Result<(Method, String, Version), StatusCod
     if parts.next().is_some() || t.is_empty() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let method = match Method::from_bytes(m.as_bytes()) {
-        Ok(x) => x,
-        Err(_) => return Err(StatusCode::BAD_REQUEST),
+    let Ok(method) = Method::from_bytes(m.as_bytes()) else {
+        return Err(StatusCode::BAD_REQUEST);
     };
     let version = match v {
         "HTTP/1.1" => Version::HTTP_11,
