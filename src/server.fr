@@ -158,29 +158,6 @@ where
     Server::bind(addr).await?.serve(handler).await
 }
 
-/// Listens on `addr` and answers every request over HTTPS with `handler`.
-///
-/// `cert_file` is a PEM file with the server's certificate chain (its own
-/// certificate first), `key_file` one with its private key (PKCS#8,
-/// PKCS#1 or SEC 1). Clients that offer HTTP/2 get it.
-pub async fn serve_tls<A, F, Fut>(
-    addr: A,
-    cert_file: &str,
-    key_file: &str,
-    handler: F,
-) -> io::Result<()>
-where
-    A: ToSocketAddrs,
-    F: Fn(Request) -> Fut + Send + Sync + 'static,
-    Fut: Future<Output = Response> + Send + 'static,
-{
-    let cert = std::fs::read(cert_file)?;
-    let key = std::fs::read(key_file)?;
-    let id = Identity::from_pkcs8(cert.as_slice(), key.as_slice())?;
-    let acceptor = TlsAcceptor::new(id)?;
-    Server::bind(addr).await?.tls(acceptor).serve(handler).await
-}
-
 // Polls `listener.poll_accept` racing against `closed` + `close_notify`.
 struct AcceptOrClose<'a> {
     listener: &'a TcpListener,
@@ -373,6 +350,29 @@ impl Server {
     pub fn close(&self) {
         self.closed.store(true, Ordering::SeqCst);
         self.close_notify.notify_waiters();
+    }
+
+    /// Listens on `addr` and answers every request over HTTPS with `handler`.
+    ///
+    /// `cert_file` is a PEM file with the server's certificate chain (its own
+    /// certificate first), `key_file` one with its private key (PKCS#8,
+    /// PKCS#1 or SEC 1). Clients that offer HTTP/2 get it.
+    pub async fn serve_tls<A, F, Fut>(
+        addr: A,
+        cert_file: &str,
+        key_file: &str,
+        handler: F,
+    ) -> io::Result<()>
+    where
+        A: ToSocketAddrs,
+        F: Fn(Request) -> Fut + Send + Sync + 'static,
+        Fut: Future<Output = Response> + Send + 'static,
+    {
+        let cert = std::fs::read(cert_file)?;
+        let key = std::fs::read(key_file)?;
+        let id = Identity::from_pkcs8(cert.as_slice(), key.as_slice())?;
+        let acceptor = TlsAcceptor::new(id)?;
+        Server::bind(addr).await?.tls(acceptor).serve(handler).await
     }
 
     fn h2_config(&self, scheme: &'static str) -> H2Config {

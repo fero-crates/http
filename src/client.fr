@@ -20,7 +20,7 @@ use crate::{
     wire::{self, Incoming, NetStream},
 };
 
-/// A value that can be converted to a [`Url`]: `&str`, `String`, `&String`,
+/// A value that can be converted to a `Url`: `&str`, `String`, `&String`,
 /// `Url`, or `&Url`.
 ///
 /// The methods of [`Client`] (and the top-level [`get`] and [`post`] helpers)
@@ -1231,7 +1231,7 @@ impl RequestBuilder {
     }
 
     /// Sets the request's body to `x` serialized to JSON (with
-    /// [`json::to_string`]), and its `Content-Type` to
+    /// `json::to_string`), and its `Content-Type` to
     /// `application/json` unless the request already has one.
     ///
     /// If `x` cannot be serialized, [`RequestBuilder::send`] or

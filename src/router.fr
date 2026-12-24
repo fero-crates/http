@@ -74,7 +74,7 @@ struct Route {
 /// conflicting.
 ///
 /// [`Router::handle`] answers a request asynchronously. Because `Router` is
-/// `Clone + Send + Sync`, it can be cloned into a [`Server::serve`] handler.
+/// `Clone + Send + Sync`, it can be cloned into a [`crate::Server::serve`] handler.
 #[derive(Clone)]
 pub struct Router {
     routes: Vec<Route>,

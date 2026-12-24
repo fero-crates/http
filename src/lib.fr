@@ -7,9 +7,9 @@
 //! client ([`Client`], [`ClientBuilder`], [`RequestBuilder`]), an async
 //! [`Server`], and a pattern-matching [`Router`].
 //!
-//! All network and body I/O is asynchronous, built on [`std::net`],
-//! [`tls`], [`std::io::AsyncRead`] / [`std::io::AsyncWrite`],
-//! [`std::task`], and [`std::time`].
+//! All network and body I/O is asynchronous, built on `std::net`,
+//! `tls`, `std::io::AsyncRead` / `std::io::AsyncWrite`,
+//! `std::task`, and `std::time`.
 //!
 //! # Clients
 //!
@@ -59,7 +59,7 @@ use std::{
 
 pub use client::{Client, ClientBuilder, RequestBuilder, get, post};
 pub use router::Router;
-pub use server::{Protocols, Server, serve, serve_tls};
+pub use server::{Protocols, Server, serve};
 pub use tls::Certificate;
 use url::Url;
 
@@ -717,7 +717,7 @@ enum BodyKind {
 /// received message is a reader too: it reads asynchronously from the
 /// connection.
 ///
-/// A body implements [`AsyncRead`] (and [`Unpin`]); most code reads one
+/// A body implements `AsyncRead` (and `Unpin`); most code reads one
 /// through its message instead, with [`Response::text`], [`Response::bytes`],
 /// [`Response::json`] or the same methods of [`Request`].
 pub struct Body {
@@ -751,7 +751,7 @@ impl Body {
         }
     }
 
-    /// Creates a streaming body of unknown length from an [`AsyncRead`] source.
+    /// Creates a streaming body of unknown length from an `AsyncRead` source.
     ///
     /// Over HTTP/1.1, a body of unknown length is sent with chunked transfer
     /// coding (a response to an HTTP/1.0 request ends when the connection
@@ -991,7 +991,7 @@ impl Request {
     }
 
     /// Returns an iterator over the decoded name-value pairs of the URL's
-    /// query (as [`Url::query_pairs`]).
+    /// query (as `Url::query_pairs`).
     pub fn query_pairs<'a>(&'a self) -> url::form_urlencoded::Parse<'a> {
         self.url.query_pairs()
     }
@@ -1038,7 +1038,7 @@ impl Request {
 
     /// Returns a mutable reference to the request's body.
     ///
-    /// The body can be read through it (it implements [`AsyncRead`]).
+    /// The body can be read through it (it implements `AsyncRead`).
     pub fn body_mut(&mut self) -> &mut Body {
         &mut self.body
     }
@@ -1107,7 +1107,7 @@ impl Request {
     /// Reads the rest of the body and returns it as text.
     ///
     /// Invalid UTF-8 is replaced with U+FFFD (as
-    /// [`String::from_utf8_lossy`]); the body's `Content-Type` charset is
+    /// `String::from_utf8_lossy`); the body's `Content-Type` charset is
     /// not looked at.
     ///
     /// # Errors
@@ -1119,7 +1119,7 @@ impl Request {
     }
 
     /// Reads the rest of the body and deserializes it from JSON (with
-    /// [`json::from_str`]).
+    /// `json::from_str`).
     ///
     /// # Errors
     ///
@@ -1217,7 +1217,7 @@ impl Response {
         Response::from_body(Body::from_bytes(bytes))
     }
 
-    /// Creates a `200 OK` response with a streaming [`AsyncRead`] body and
+    /// Creates a `200 OK` response with a streaming `AsyncRead` body and
     /// optional known length.
     pub fn from_reader<R: AsyncRead + Send + 'static>(r: R, len: Option<u64>) -> Response {
         Response::from_body(Body::from_reader_with_len(r, len))
@@ -1236,7 +1236,7 @@ impl Response {
     }
 
     /// Creates a `200 OK` response with `x` serialized to JSON (with
-    /// [`json::to_string`]) as its body and
+    /// `json::to_string`) as its body and
     /// `Content-Type: application/json`.
     ///
     /// If `x` cannot be serialized, the response is a
@@ -1333,7 +1333,7 @@ impl Response {
 
     /// Returns a mutable reference to the response's body.
     ///
-    /// The body can be read through it (it implements [`AsyncRead`]); so can
+    /// The body can be read through it (it implements `AsyncRead`); so can
     /// the response itself.
     pub fn body_mut(&mut self) -> &mut Body {
         &mut self.body
@@ -1393,7 +1393,7 @@ impl Response {
     }
 
     /// Reads the rest of the body and deserializes it from JSON (with
-    /// [`json::from_str`]).
+    /// `json::from_str`).
     ///
     /// # Errors
     ///
