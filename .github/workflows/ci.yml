@@ -38,10 +38,15 @@ jobs:
         run: fero fmt --check
 
       - name: Check
-        run: fero check --all-targets -D warnings
+        run: |
+          fero check --all-targets -D warnings
+          fero check --all-targets --no-default-features -D warnings
 
       - name: Test
-        run: fero test --check -D warnings
+        run: |
+          fero test
+          fero test --no-default-features
+          fero test --all-features
 
       - name: Check documentation
         run: fero doc --no-deps -D warnings

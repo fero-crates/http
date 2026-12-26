@@ -8,7 +8,7 @@ use std::{
     net::TcpStream,
     pin::Pin,
     sync::{Arc, Mutex},
-    task::{self, Context, Poll, block_on},
+    task::{self, Context, Poll},
     time::{self, Duration},
 };
 
@@ -134,169 +134,163 @@ async fn h2c_server() -> Server {
 }
 
 #[test]
-fn over_tls_and_prior_knowledge() {
-    block_on(async {
-        let seen = Seen::new();
-        let tls_port = start(tls_server().await, seen.clone());
-        let c = tls_client().build().unwrap();
-        let base = format!("https://localhost:{}", tls_port);
+async fn over_tls_and_prior_knowledge() {
+    let seen = Seen::new();
+    let tls_port = start(tls_server().await, seen.clone());
+    let c = tls_client().build().unwrap();
+    let base = format!("https://localhost:{}", tls_port);
 
-        let r = c
-            .get(format!("{}/a", base).as_str())
-            .header("Cookie", "a=1")
-            .header("x-many", "1")
+    let r = c
+        .get(format!("{}/a", base).as_str())
+        .header("Cookie", "a=1")
+        .header("x-many", "1")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.version(), Version::HTTP_2);
+    assert_eq!(r.header("x-seen"), Some(format!("localhost:{}", tls_port).as_str()));
+    assert_eq!(r.text().await.unwrap(), "HTTP/2.0 GET /a cookie=a=1 x=1 body=0".to_string());
+
+    let r = c
+        .post(format!("{}/p", base).as_str())
+        .body("12345")
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.text().await.unwrap(), "HTTP/2.0 POST /p cookie=- x= body=5".to_string());
+
+    // HEAD: the length, no body; 204.
+    let r = c
+        .head(format!("{}/big?777", base).as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.content_length(), Some(777));
+    assert_eq!(r.bytes().await.unwrap().len(), 0);
+    assert_eq!(c.get(format!("{}/empty", base).as_str())
             .send()
             .await
-            .unwrap();
-        assert_eq!(r.version(), Version::HTTP_2);
-        assert_eq!(r.header("x-seen"), Some(format!("localhost:{}", tls_port).as_str()));
-        assert_eq!(r.text().await.unwrap(), "HTTP/2.0 GET /a cookie=a=1 x=1 body=0".to_string());
+            .unwrap()
+            .status(), StatusCode::NO_CONTENT);
 
-        let r = c
-            .post(format!("{}/p", base).as_str())
-            .body("12345")
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.text().await.unwrap(), "HTTP/2.0 POST /p cookie=- x= body=5".to_string());
+    // Only HTTP/1.1 when asked.
+    let r = tls_client()
+        .http1_only()
+        .build()
+        .unwrap()
+        .get(format!("{}/b", base).as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.version(), Version::HTTP_11);
+    assert!(r.text().await.unwrap().starts_with("HTTP/1.1 GET /b"));
 
-        // HEAD: the length, no body; 204.
-        let r = c
-            .head(format!("{}/big?777", base).as_str())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.content_length(), Some(777));
-        assert_eq!(r.bytes().await.unwrap().len(), 0);
-        assert_eq!(c.get(format!("{}/empty", base).as_str())
+    // A server speaking HTTP/1.1 only: the client follows.
+    let mut p1 = Protocols::new();
+    p1.set_http1(true);
+    let h1_port = start(tls_server().await.protocols(p1), seen.clone());
+    let r = c
+        .get(format!("https://localhost:{}/c", h1_port).as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.version(), Version::HTTP_11);
+
+    // Prior knowledge without TLS; the same server answers HTTP/1.1 too.
+    let pk_port = start(h2c_server().await, seen.clone());
+    let pk = Client::builder().http2_prior_knowledge().build().unwrap();
+    let r = pk
+        .get(format!("http://127.0.0.1:{}/d", pk_port).as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.version(), Version::HTTP_2);
+    assert_eq!(r.text().await.unwrap(), "HTTP/2.0 GET /d cookie=- x= body=0".to_string());
+    let r = Client::new()
+        .get(format!("http://127.0.0.1:{}/e", pk_port).as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.version(), Version::HTTP_11);
+}
+
+#[test]
+async fn many_streams_one_connection() {
+    let seen = Seen::new();
+    let port = start(tls_server().await, seen.clone());
+    let c = tls_client().build().unwrap();
+    // (The connection first: then every request finds it.)
+    let first = c
+        .get(format!("https://localhost:{}/first", port).as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(first.version(), Version::HTTP_2);
+    let _ = first.text().await.unwrap();
+
+    let mut hs = Vec::new();
+    for i in 0..100usize {
+        let c2 = c.clone();
+        let url = format!("https://localhost:{}/s{}", port, i);
+        hs.push(task::spawn(async move {
+            let r = c2
+                .post(url.as_str())
+                .body("q".repeat(i * 300))
                 .send()
                 .await
-                .unwrap()
-                .status(), StatusCode::NO_CONTENT);
-
-        // Only HTTP/1.1 when asked.
-        let r = tls_client()
-            .http1_only()
-            .build()
-            .unwrap()
-            .get(format!("{}/b", base).as_str())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.version(), Version::HTTP_11);
-        assert!(r.text().await.unwrap().starts_with("HTTP/1.1 GET /b"));
-
-        // A server speaking HTTP/1.1 only: the client follows.
-        let mut p1 = Protocols::new();
-        p1.set_http1(true);
-        let h1_port = start(tls_server().await.protocols(p1), seen.clone());
-        let r = c
-            .get(format!("https://localhost:{}/c", h1_port).as_str())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.version(), Version::HTTP_11);
-
-        // Prior knowledge without TLS; the same server answers HTTP/1.1 too.
-        let pk_port = start(h2c_server().await, seen.clone());
-        let pk = Client::builder().http2_prior_knowledge().build().unwrap();
-        let r = pk
-            .get(format!("http://127.0.0.1:{}/d", pk_port).as_str())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.version(), Version::HTTP_2);
-        assert_eq!(r.text().await.unwrap(), "HTTP/2.0 GET /d cookie=- x= body=0".to_string());
-        let r = Client::new()
-            .get(format!("http://127.0.0.1:{}/e", pk_port).as_str())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.version(), Version::HTTP_11);
-    });
+                .unwrap();
+            let is_h2 = r.version() == Version::HTTP_2;
+            let txt = r.text().await.unwrap();
+            is_h2 && txt.ends_with(format!("body={}", i * 300).as_str())
+        }));
+    }
+    for h in hs {
+        assert!(h.await.unwrap());
+    }
+    assert_eq!(seen.len(), 1);
 }
 
 #[test]
-fn many_streams_one_connection() {
-    block_on(async {
-        let seen = Seen::new();
-        let port = start(tls_server().await, seen.clone());
-        let c = tls_client().build().unwrap();
-        // (The connection first: then every request finds it.)
-        let first = c
-            .get(format!("https://localhost:{}/first", port).as_str())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(first.version(), Version::HTTP_2);
-        let _ = first.text().await.unwrap();
+async fn big_bodies_and_timeouts() {
+    let seen = Seen::new();
+    let port = start(h2c_server().await, seen.clone());
+    let c = Client::builder().http2_prior_knowledge().build().unwrap();
+    let base = format!("http://127.0.0.1:{}", port);
+    // Past every window both ways (streamed back without a length).
+    let up: Vec<u8> = (0..5000000)
+        .map(|i: i32| -> u8 { (i % 251) as u8 })
+        .collect();
+    let r = c
+        .post(format!("{}/echo", base).as_str())
+        .body(up.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.content_length(), None);
+    assert!(r.bytes().await.unwrap() == up);
 
-        let mut hs = Vec::new();
-        for i in 0..100usize {
-            let c2 = c.clone();
-            let url = format!("https://localhost:{}/s{}", port, i);
-            hs.push(task::spawn(async move {
-                let r = c2
-                    .post(url.as_str())
-                    .body("q".repeat(i * 300))
-                    .send()
-                    .await
-                    .unwrap();
-                let is_h2 = r.version() == Version::HTTP_2;
-                let txt = r.text().await.unwrap();
-                is_h2 && txt.ends_with(format!("body={}", i * 300).as_str())
-            }));
-        }
-        for h in hs {
-            assert!(h.await.unwrap());
-        }
-        assert_eq!(seen.len(), 1);
-    });
-}
+    let r = c
+        .get(format!("{}/big?5000000", base).as_str())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.bytes().await.unwrap().len(), 5000000);
 
-#[test]
-fn big_bodies_and_timeouts() {
-    block_on(async {
-        let seen = Seen::new();
-        let port = start(h2c_server().await, seen.clone());
-        let c = Client::builder().http2_prior_knowledge().build().unwrap();
-        let base = format!("http://127.0.0.1:{}", port);
-        // Past every window both ways (streamed back without a length).
-        let up: Vec<u8> = (0..5000000)
-            .map(|i: i32| -> u8 { (i % 251) as u8 })
-            .collect();
-        let r = c
-            .post(format!("{}/echo", base).as_str())
-            .body(up.clone())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.content_length(), None);
-        assert!(r.bytes().await.unwrap() == up);
+    // A request's timeout resets its stream; the connection goes on.
+    let e = c
+        .get(format!("{}/slow", base).as_str())
+        .timeout(Duration::from_millis(200))
+        .send()
+        .await;
+    assert!(e.is_err());
 
-        let r = c
-            .get(format!("{}/big?5000000", base).as_str())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(r.bytes().await.unwrap().len(), 5000000);
-
-        // A request's timeout resets its stream; the connection goes on.
-        let e = c
-            .get(format!("{}/slow", base).as_str())
-            .timeout(Duration::from_millis(200))
-            .send()
-            .await;
-        assert!(e.is_err());
-
-        let r = c
-            .get(format!("{}/after", base).as_str())
-            .send()
-            .await
-            .unwrap();
-        assert!(r.text().await.unwrap().starts_with("HTTP/2.0 GET /after"));
-        assert_eq!(seen.len(), 1);
-    });
+    let r = c
+        .get(format!("{}/after", base).as_str())
+        .send()
+        .await
+        .unwrap();
+    assert!(r.text().await.unwrap().starts_with("HTTP/2.0 GET /after"));
+    assert_eq!(seen.len(), 1);
 }
 
 // --- Frames by hand ----------------------------------------------------------
@@ -374,114 +368,112 @@ fn block(fields: &[(&str, &str)]) -> Vec<u8> {
 }
 
 #[test]
-fn frames_by_hand() {
-    block_on(async {
-        let seen = Seen::new();
-        let port = start(h2c_server().await, seen);
-        let get = [
+async fn frames_by_hand() {
+    let seen = Seen::new();
+    let port = start(h2c_server().await, seen);
+    let get = [
+        (":method", "GET"),
+        (":scheme", "http"),
+        (":path", "/raw"),
+        (":authority", "x"),
+    ];
+    // A request: its response's HEADERS and DATA.
+    let mut s = h2_conn(port).await;
+    let mut out: Vec<u8> = Vec::new();
+    put_frame(&mut out, 1, 5, 1, block(&get).as_slice());
+    put_frame(&mut out, 6, 0, 0, b"pingpong");
+    s.write_all(out.as_slice()).await.unwrap();
+    let mut d = Decoder::new(4096);
+    let mut got_ping = false;
+    let mut status = String::new();
+    let mut body: Vec<u8> = Vec::new();
+    let mut ended = false;
+    // (The PING's ACK and the response in either order.)
+    while !(ended && got_ping) {
+        let (kind, flags, id, p) = next_frame(&mut s).await.unwrap();
+        if kind == 6 {
+            assert!(flags & 1 == 1 && p.as_slice() == b"pingpong");
+            got_ping = true;
+        }
+        if kind == 1 && id == 1 {
+            status = d.decode_full(p.as_slice()).unwrap()[0].value.clone();
+        }
+        if kind == 0 && id == 1 {
+            body.extend_from_slice(p.as_slice());
+            if flags & 1 == 1 {
+                ended = true;
+            }
+        }
+    }
+    assert_eq!(status, "200".to_string());
+    assert_eq!(String::from_utf8(body).unwrap(), "HTTP/2.0 GET /raw cookie=- x= body=0".to_string());
+    // Malformed requests: the stream reset (PROTOCOL_ERROR), the
+    // connection kept.
+    let bads: [&[(&str, &str)]; 4] = [
+        &[
             (":method", "GET"),
             (":scheme", "http"),
-            (":path", "/raw"),
-            (":authority", "x"),
-        ];
-        // A request: its response's HEADERS and DATA.
-        let mut s = h2_conn(port).await;
+            (":path", "/"),
+            ("Upper", "x"),
+        ],
+        &[
+            (":method", "GET"),
+            (":scheme", "http"),
+            ("a", "b"),
+            (":path", "/"),
+        ],
+        &[
+            (":method", "GET"),
+            (":scheme", "http"),
+            (":path", "/"),
+            ("connection", "close"),
+        ],
+        &[(":method", "GET"), (":scheme", "http")],
+    ];
+    let mut id = 3;
+    for b in bads.iter() {
         let mut out: Vec<u8> = Vec::new();
-        put_frame(&mut out, 1, 5, 1, block(&get).as_slice());
-        put_frame(&mut out, 6, 0, 0, b"pingpong");
+        put_frame(&mut out, 1, 5, id, block(*b).as_slice());
         s.write_all(out.as_slice()).await.unwrap();
-        let mut d = Decoder::new(4096);
-        let mut got_ping = false;
-        let mut status = String::new();
-        let mut body: Vec<u8> = Vec::new();
-        let mut ended = false;
-        // (The PING's ACK and the response in either order.)
-        while !(ended && got_ping) {
-            let (kind, flags, id, p) = next_frame(&mut s).await.unwrap();
-            if kind == 6 {
-                assert!(flags & 1 == 1 && p.as_slice() == b"pingpong");
-                got_ping = true;
-            }
-            if kind == 1 && id == 1 {
-                status = d.decode_full(p.as_slice()).unwrap()[0].value.clone();
-            }
-            if kind == 0 && id == 1 {
-                body.extend_from_slice(p.as_slice());
-                if flags & 1 == 1 {
-                    ended = true;
-                }
-            }
-        }
-        assert_eq!(status, "200".to_string());
-        assert_eq!(String::from_utf8(body).unwrap(), "HTTP/2.0 GET /raw cookie=- x= body=0".to_string());
-        // Malformed requests: the stream reset (PROTOCOL_ERROR), the
-        // connection kept.
-        let bads: [&[(&str, &str)]; 4] = [
-            &[
-                (":method", "GET"),
-                (":scheme", "http"),
-                (":path", "/"),
-                ("Upper", "x"),
-            ],
-            &[
-                (":method", "GET"),
-                (":scheme", "http"),
-                ("a", "b"),
-                (":path", "/"),
-            ],
-            &[
-                (":method", "GET"),
-                (":scheme", "http"),
-                (":path", "/"),
-                ("connection", "close"),
-            ],
-            &[(":method", "GET"), (":scheme", "http")],
-        ];
-        let mut id = 3;
-        for b in bads.iter() {
-            let mut out: Vec<u8> = Vec::new();
-            put_frame(&mut out, 1, 5, id, block(*b).as_slice());
-            s.write_all(out.as_slice()).await.unwrap();
-            let f = until(&mut s, 3).await.unwrap();
-            assert_eq!(f.2, id);
-            assert_eq!(u32::from_be_bytes([f.3[0], f.3[1], f.3[2], f.3[3]]), 1);
-            id += 2;
-        }
-        // Connection errors: GOAWAY with the code.
-        let mut f: Vec<u8> = Vec::new();
-        put_frame(&mut f, 0, 0, 0, b"x");
-        assert_eq!(goaway_code(port, f.as_slice()).await, 1);
-        f.clear();
-        put_frame(&mut f, 1, 5, 1, &[0x80]);
-        assert_eq!(goaway_code(port, f.as_slice()).await, 9);
-        f.clear();
-        put_frame(&mut f, 8, 0, 0, &[0x7f, 0xff, 0xff, 0xff]);
-        assert_eq!(goaway_code(port, f.as_slice()).await, 3);
-        f.clear();
-        put_frame(&mut f, 0, 0, 1, "x".repeat(20000).as_bytes());
-        assert_eq!(goaway_code(port, f.as_slice()).await, 6);
-        f.clear();
-        // (HEADERS not ended, then not CONTINUATION.)
-        put_frame(&mut f, 1, 1, 1, block(&get).as_slice());
-        put_frame(&mut f, 0, 0, 1, b"x");
-        assert_eq!(goaway_code(port, f.as_slice()).await, 1);
-        // DATA after the request ended: that stream's error (STREAM_CLOSED).
-        let mut s = h2_conn(port).await;
-        f.clear();
-        put_frame(&mut f, 1, 5, 1, block(&get).as_slice());
-        put_frame(&mut f, 0, 0, 1, b"x");
-        s.write_all(f.as_slice()).await.unwrap();
-        let r = until(&mut s, 3).await.unwrap();
-        assert_eq!(r.2, 1);
-        assert_eq!(u32::from_be_bytes([r.3[0], r.3[1], r.3[2], r.3[3]]), 5);
-        f.clear();
-        put_frame(&mut f, 1, 5, 2, block(&get).as_slice());
-        assert_eq!(goaway_code(port, f.as_slice()).await, 1);
-    });
+        let f = until(&mut s, 3).await.unwrap();
+        assert_eq!(f.2, id);
+        assert_eq!(u32::from_be_bytes([f.3[0], f.3[1], f.3[2], f.3[3]]), 1);
+        id += 2;
+    }
+    // Connection errors: GOAWAY with the code.
+    let mut f: Vec<u8> = Vec::new();
+    put_frame(&mut f, 0, 0, 0, b"x");
+    assert_eq!(goaway_code(port, f.as_slice()).await, 1);
+    f.clear();
+    put_frame(&mut f, 1, 5, 1, &[0x80]);
+    assert_eq!(goaway_code(port, f.as_slice()).await, 9);
+    f.clear();
+    put_frame(&mut f, 8, 0, 0, &[0x7f, 0xff, 0xff, 0xff]);
+    assert_eq!(goaway_code(port, f.as_slice()).await, 3);
+    f.clear();
+    put_frame(&mut f, 0, 0, 1, "x".repeat(20000).as_bytes());
+    assert_eq!(goaway_code(port, f.as_slice()).await, 6);
+    f.clear();
+    // (HEADERS not ended, then not CONTINUATION.)
+    put_frame(&mut f, 1, 1, 1, block(&get).as_slice());
+    put_frame(&mut f, 0, 0, 1, b"x");
+    assert_eq!(goaway_code(port, f.as_slice()).await, 1);
+    // DATA after the request ended: that stream's error (STREAM_CLOSED).
+    let mut s = h2_conn(port).await;
+    f.clear();
+    put_frame(&mut f, 1, 5, 1, block(&get).as_slice());
+    put_frame(&mut f, 0, 0, 1, b"x");
+    s.write_all(f.as_slice()).await.unwrap();
+    let r = until(&mut s, 3).await.unwrap();
+    assert_eq!(r.2, 1);
+    assert_eq!(u32::from_be_bytes([r.3[0], r.3[1], r.3[2], r.3[3]]), 5);
+    f.clear();
+    put_frame(&mut f, 1, 5, 2, block(&get).as_slice());
+    assert_eq!(goaway_code(port, f.as_slice()).await, 1);
 }
 
 #[test]
-fn trailers_and_full_duplex_streaming() {
+async fn trailers_and_full_duplex_streaming() {
     use std::sync::aio::mpsc;
 
     struct ChanReader {
@@ -539,153 +531,149 @@ fn trailers_and_full_duplex_streaming() {
         }
     }
 
-    block_on(async {
-        let mut protos = Protocols::default();
-        protos.set_unencrypted_http2(true);
-        let srv = Server::bind("127.0.0.1:0").await.unwrap().protocols(protos);
-        let addr = srv.local_addr();
-        let srv_handle = srv.clone();
-        task::spawn(async move {
-            let _ = srv_handle
-                .serve(async |mut req: Request| -> Response {
-                    let path = req.path().to_string();
-                    if path == "/static-trailers" {
-                        return Response::from_bytes(b"hello".to_vec())
-                            .with_header("content-type", "application/grpc")
-                            .with_trailer("grpc-status", "0")
-                            .with_trailer("x-custom-trailer", "ok");
-                    }
-                    if path == "/duplex" {
-                        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
-                        let trailers = Arc::new(Mutex::new(http::HeaderMap::new()));
-                        let trailers_bg = trailers.clone();
-                        task::spawn(async move {
-                            let mut buf = [0u8; 64];
-                            let mut count = 0usize;
-                            loop {
-                                match req.body_mut().read(&mut buf).await {
-                                    Ok(0) => break,
-                                    Ok(n) => {
-                                        count += 1;
-                                        let mut out = b"echo:".to_vec();
-                                        out.extend_from_slice(&buf[..n]);
-                                        let _ = tx.send(out);
-                                    }
-                                    Err(_) => break,
+    let mut protos = Protocols::default();
+    protos.set_unencrypted_http2(true);
+    let srv = Server::bind("127.0.0.1:0").await.unwrap().protocols(protos);
+    let addr = srv.local_addr();
+    let srv_handle = srv.clone();
+    task::spawn(async move {
+        let _ = srv_handle
+            .serve(async |mut req: Request| -> Response {
+                let path = req.path().to_string();
+                if path == "/static-trailers" {
+                    return Response::from_bytes(b"hello".to_vec())
+                        .with_header("content-type", "application/grpc")
+                        .with_trailer("grpc-status", "0")
+                        .with_trailer("x-custom-trailer", "ok");
+                }
+                if path == "/duplex" {
+                    let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                    let trailers = Arc::new(Mutex::new(http::HeaderMap::new()));
+                    let trailers_bg = trailers.clone();
+                    task::spawn(async move {
+                        let mut buf = [0u8; 64];
+                        let mut count = 0usize;
+                        loop {
+                            match req.body_mut().read(&mut buf).await {
+                                Ok(0) => break,
+                                Ok(n) => {
+                                    count += 1;
+                                    let mut out = b"echo:".to_vec();
+                                    out.extend_from_slice(&buf[..n]);
+                                    let _ = tx.send(out);
                                 }
+                                Err(_) => break,
                             }
-                            if let Ok(mut tr) = trailers_bg.lock() {
-                                tr.append("grpc-status", "0");
-                                tr.append("x-chunks", count.to_string().as_str());
-                            }
-                        });
-                        return Response::from_reader(ChanReader::new(rx), None)
-                            .with_header("content-type", "application/grpc")
-                            .with_trailers_handle(trailers);
-                    }
-                    if path == "/early-reply" {
-                        // Reply immediately with body + trailers WITHOUT reading the client's
-                        // streaming request body -> server sends RST_STREAM(NO_ERROR) after
-                        // END_STREAM.
-                        return Response::from_bytes(b"early-body".to_vec())
-                            .with_trailer("grpc-status", "7")
-                            .with_trailer("grpc-message", "denied");
-                    }
-                    if path == "/zero-len-stream" {
-                        return Response::from_reader(MemReader::new(Vec::new()), Some(0))
-                            .with_trailer("grpc-status", "0");
-                    }
-                    if path == "/no-content" {
-                        return Response::new(StatusCode::NO_CONTENT)
-                            .with_trailer("x-ignored", "1");
-                    }
-                    Response::new(StatusCode::NOT_FOUND)
-                })
-                .await;
-        });
-
-        let client = Client::builder().http2_prior_knowledge().build().unwrap();
-
-        // 1. Static response trailers
-        let resp = client
-            .post(format!("http://{}/static-trailers", addr))
-            .body(Vec::new())
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(resp.version(), Version::HTTP_2);
-        let tr_handle = resp.trailers_handle();
-        let body = resp.bytes().await.unwrap();
-        assert_eq!(body, b"hello");
-        let tr = tr_handle.lock().unwrap().clone();
-        assert_eq!(tr.get("grpc-status"), Some("0"));
-        assert_eq!(tr.get("x-custom-trailer"), Some("ok"));
-
-        // 2. Full-duplex streaming + deferred response trailers
-        let (req_tx, req_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        req_tx.send(b"ping1".to_vec()).unwrap();
-        let mut resp2 = client
-            .post(format!("http://{}/duplex", addr))
-            .body(Body::from_reader(ChanReader::new(req_rx)))
-            .send()
-            .await
-            .unwrap();
-        // Read first echoed chunk BEFORE closing the request stream (proves full-duplex!).
-        let mut first = [0u8; 32];
-        let n1 = resp2.body_mut().read(&mut first).await.unwrap();
-        assert_eq!(&first[..n1], b"echo:ping1");
-
-        // Now send a second chunk and close the request stream.
-        req_tx.send(b"ping2".to_vec()).unwrap();
-        drop(req_tx);
-
-        let mut rest = Vec::new();
-        resp2.body_mut().read_to_end(&mut rest).await.unwrap();
-        assert_eq!(rest, b"echo:ping2");
-        let tr2 = resp2.trailers();
-        assert_eq!(tr2.get("grpc-status"), Some("0"));
-        assert!(tr2.get("x-chunks").is_some());
-
-        // 3. Server early reply + RST_STREAM(NO_ERROR) must NOT discard response body (RFC 9113
-        //    §8.1)
-        let (_hold_tx, hold_rx) = mpsc::unbounded_channel::<Vec<u8>>();
-        let early_resp = client
-            .post(format!("http://{}/early-reply", addr))
-            .body(Body::from_reader(ChanReader::new(hold_rx)))
-            .send()
-            .await
-            .unwrap();
-        let early_tr_h = early_resp.trailers_handle();
-        // Give RST_STREAM(NO_ERROR) a moment to arrive before reading body
-        time::sleep(Duration::from_millis(20)).await;
-        let early_body = early_resp.bytes().await.unwrap();
-        assert_eq!(early_body, b"early-body");
-        let early_tr = early_tr_h.lock().unwrap().clone();
-        assert_eq!(early_tr.get("grpc-status"), Some("7"));
-        assert_eq!(early_tr.get("grpc-message"), Some("denied"));
-
-        // 4. Streaming body with known length 0 still delivers trailers
-        let zresp = client
-            .post(format!("http://{}/zero-len-stream", addr))
-            .body(Vec::new())
-            .send()
-            .await
-            .unwrap();
-        let ztr_h = zresp.trailers_handle();
-        assert!(zresp.bytes().await.unwrap().is_empty());
-        assert_eq!(ztr_h.lock().unwrap().get("grpc-status"), Some("0"));
-
-        // 5. 204 No Content never sends trailers/DATA
-        let nc = client
-            .get(format!("http://{}/no-content", addr))
-            .send()
-            .await
-            .unwrap();
-        assert_eq!(nc.status(), StatusCode::NO_CONTENT);
-        assert!(nc.bytes().await.unwrap().is_empty());
-
-        srv.close();
+                        }
+                        if let Ok(mut tr) = trailers_bg.lock() {
+                            tr.append("grpc-status", "0");
+                            tr.append("x-chunks", count.to_string().as_str());
+                        }
+                    });
+                    return Response::from_reader(ChanReader::new(rx), None)
+                        .with_header("content-type", "application/grpc")
+                        .with_trailers_handle(trailers);
+                }
+                if path == "/early-reply" {
+                    // Reply immediately with body + trailers WITHOUT reading the client's
+                    // streaming request body -> server sends RST_STREAM(NO_ERROR) after
+                    // END_STREAM.
+                    return Response::from_bytes(b"early-body".to_vec())
+                        .with_trailer("grpc-status", "7")
+                        .with_trailer("grpc-message", "denied");
+                }
+                if path == "/zero-len-stream" {
+                    return Response::from_reader(MemReader::new(Vec::new()), Some(0))
+                        .with_trailer("grpc-status", "0");
+                }
+                if path == "/no-content" {
+                    return Response::new(StatusCode::NO_CONTENT).with_trailer("x-ignored", "1");
+                }
+                Response::new(StatusCode::NOT_FOUND)
+            })
+            .await;
     });
+
+    let client = Client::builder().http2_prior_knowledge().build().unwrap();
+
+    // 1. Static response trailers
+    let resp = client
+        .post(format!("http://{}/static-trailers", addr))
+        .body(Vec::new())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(resp.version(), Version::HTTP_2);
+    let tr_handle = resp.trailers_handle();
+    let body = resp.bytes().await.unwrap();
+    assert_eq!(body, b"hello");
+    let tr = tr_handle.lock().unwrap().clone();
+    assert_eq!(tr.get("grpc-status"), Some("0"));
+    assert_eq!(tr.get("x-custom-trailer"), Some("ok"));
+
+    // 2. Full-duplex streaming + deferred response trailers
+    let (req_tx, req_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    req_tx.send(b"ping1".to_vec()).unwrap();
+    let mut resp2 = client
+        .post(format!("http://{}/duplex", addr))
+        .body(Body::from_reader(ChanReader::new(req_rx)))
+        .send()
+        .await
+        .unwrap();
+    // Read first echoed chunk BEFORE closing the request stream (proves full-duplex!).
+    let mut first = [0u8; 32];
+    let n1 = resp2.body_mut().read(&mut first).await.unwrap();
+    assert_eq!(&first[..n1], b"echo:ping1");
+
+    // Now send a second chunk and close the request stream.
+    req_tx.send(b"ping2".to_vec()).unwrap();
+    drop(req_tx);
+
+    let mut rest = Vec::new();
+    resp2.body_mut().read_to_end(&mut rest).await.unwrap();
+    assert_eq!(rest, b"echo:ping2");
+    let tr2 = resp2.trailers();
+    assert_eq!(tr2.get("grpc-status"), Some("0"));
+    assert!(tr2.get("x-chunks").is_some());
+
+    // 3. Server early reply + RST_STREAM(NO_ERROR) must NOT discard response body (RFC 9113 §8.1)
+    let (_hold_tx, hold_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+    let early_resp = client
+        .post(format!("http://{}/early-reply", addr))
+        .body(Body::from_reader(ChanReader::new(hold_rx)))
+        .send()
+        .await
+        .unwrap();
+    let early_tr_h = early_resp.trailers_handle();
+    // Give RST_STREAM(NO_ERROR) a moment to arrive before reading body
+    time::sleep(Duration::from_millis(20)).await;
+    let early_body = early_resp.bytes().await.unwrap();
+    assert_eq!(early_body, b"early-body");
+    let early_tr = early_tr_h.lock().unwrap().clone();
+    assert_eq!(early_tr.get("grpc-status"), Some("7"));
+    assert_eq!(early_tr.get("grpc-message"), Some("denied"));
+
+    // 4. Streaming body with known length 0 still delivers trailers
+    let zresp = client
+        .post(format!("http://{}/zero-len-stream", addr))
+        .body(Vec::new())
+        .send()
+        .await
+        .unwrap();
+    let ztr_h = zresp.trailers_handle();
+    assert!(zresp.bytes().await.unwrap().is_empty());
+    assert_eq!(ztr_h.lock().unwrap().get("grpc-status"), Some("0"));
+
+    // 5. 204 No Content never sends trailers/DATA
+    let nc = client
+        .get(format!("http://{}/no-content", addr))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(nc.status(), StatusCode::NO_CONTENT);
+    assert!(nc.bytes().await.unwrap().is_empty());
+
+    srv.close();
 }
 
 const ROOT: &str = "-----BEGIN CERTIFICATE-----

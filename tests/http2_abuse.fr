@@ -10,7 +10,7 @@ use std::{
         Arc,
         atomic::{AtomicUsize, Ordering},
     },
-    task::{self, block_on},
+    task,
     time::{self, Duration},
 };
 
@@ -46,92 +46,88 @@ async fn h2c() -> Server {
 }
 
 #[test]
-fn reset_streams_do_not_pile_up_handlers() {
-    block_on(async {
-        let running = Arc::new(AtomicUsize::new(0));
-        let most = Arc::new(AtomicUsize::new(0));
-        let server = h2c().await;
-        let port = server.local_addr().port();
-        let running_bg = running;
-        let most_bg = most.clone();
-        task::spawn(async move {
-            let _ = server
-                .serve(move |_req: Request| {
-                    let running = running_bg.clone();
-                    let most = most_bg.clone();
-                    async move {
-                        let n = running.fetch_add(1, Ordering::SeqCst) + 1;
-                        if n > most.load(Ordering::SeqCst) {
-                            most.store(n, Ordering::SeqCst);
-                        }
-                        time::sleep(Duration::from_secs(2)).await;
-                        running.fetch_sub(1, Ordering::SeqCst);
-                        Response::from_string("late")
+async fn reset_streams_do_not_pile_up_handlers() {
+    let running = Arc::new(AtomicUsize::new(0));
+    let most = Arc::new(AtomicUsize::new(0));
+    let server = h2c().await;
+    let port = server.local_addr().port();
+    let running_bg = running;
+    let most_bg = most.clone();
+    task::spawn(async move {
+        let _ = server
+            .serve(move |_req: Request| {
+                let running = running_bg.clone();
+                let most = most_bg.clone();
+                async move {
+                    let n = running.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n > most.load(Ordering::SeqCst) {
+                        most.store(n, Ordering::SeqCst);
                     }
-                })
-                .await;
-        });
-        let mut s = connect(port).await;
-        // GET / (static table: :method GET, :scheme http, :path /; :authority
-        // "a").
-        let block = [0x82u8, 0x86, 0x84, 0x41, 0x01, b'a'];
-        let mut out: Vec<u8> = Vec::new();
-        let mut id = 1u32;
-        while id < 2000 {
-            out.extend_from_slice(frame(1, 0x5, id, &block).as_slice());
-            out.extend_from_slice(frame(3, 0, id, &8u32.to_be_bytes()).as_slice());
-            id += 2;
-        }
-        s.write_all(out.as_slice()).await.unwrap();
-        time::sleep(Duration::from_millis(500)).await;
-        let m = most.load(Ordering::SeqCst);
-        assert!(m > 0 && m <= 250, "{} handlers at once", m);
-        drop(s);
+                    time::sleep(Duration::from_secs(2)).await;
+                    running.fetch_sub(1, Ordering::SeqCst);
+                    Response::from_string("late")
+                }
+            })
+            .await;
     });
+    let mut s = connect(port).await;
+    // GET / (static table: :method GET, :scheme http, :path /; :authority
+    // "a").
+    let block = [0x82u8, 0x86, 0x84, 0x41, 0x01, b'a'];
+    let mut out: Vec<u8> = Vec::new();
+    let mut id = 1u32;
+    while id < 2000 {
+        out.extend_from_slice(frame(1, 0x5, id, &block).as_slice());
+        out.extend_from_slice(frame(3, 0, id, &8u32.to_be_bytes()).as_slice());
+        id += 2;
+    }
+    s.write_all(out.as_slice()).await.unwrap();
+    time::sleep(Duration::from_millis(500)).await;
+    let m = most.load(Ordering::SeqCst);
+    assert!(m > 0 && m <= 250, "{} handlers at once", m);
+    drop(s);
 }
 
 #[test]
-fn an_unread_peer_is_sent_goaway() {
-    block_on(async {
-        let server = h2c().await;
-        let port = server.local_addr().port();
-        task::spawn(async move {
-            let _ = server
-                .serve(async |_req: Request| Response::from_string("ok"))
-                .await;
-        });
-        let mut s = connect(port).await;
-        // PINGs, never reading the acks: the server stops at its queue's limit.
-        let ping = frame(6, 0, 0, &[1u8, 2, 3, 4, 5, 6, 7, 8]);
-        let mut batch: Vec<u8> = Vec::new();
-        for _ in 0..1000 {
-            batch.extend_from_slice(ping.as_slice());
+async fn an_unread_peer_is_sent_goaway() {
+    let server = h2c().await;
+    let port = server.local_addr().port();
+    task::spawn(async move {
+        let _ = server
+            .serve(async |_req: Request| Response::from_string("ok"))
+            .await;
+    });
+    let mut s = connect(port).await;
+    // PINGs, never reading the acks: the server stops at its queue's limit.
+    let ping = frame(6, 0, 0, &[1u8, 2, 3, 4, 5, 6, 7, 8]);
+    let mut batch: Vec<u8> = Vec::new();
+    for _ in 0..1000 {
+        batch.extend_from_slice(ping.as_slice());
+    }
+    for _ in 0..2000 {
+        if s.write_all(batch.as_slice()).await.is_err() {
+            break;
         }
-        for _ in 0..2000 {
-            if s.write_all(batch.as_slice()).await.is_err() {
+    }
+    // Then the connection ends (after GOAWAY): reading reaches its end.
+    let mut buf = [0u8; 65536];
+    let mut total = 0usize;
+    let mut reset = false;
+    loop {
+        match time::timeout(Duration::from_secs(10), s.read(&mut buf)).await {
+            Err(_) => {
+                assert!(false, "the connection stayed open");
+                break;
+            }
+            Ok(Ok(0)) => break,
+            Ok(Ok(n)) => total += n,
+            Ok(Err(_)) => {
+                reset = true;
                 break;
             }
         }
-        // Then the connection ends (after GOAWAY): reading reaches its end.
-        let mut buf = [0u8; 65536];
-        let mut total = 0usize;
-        let mut reset = false;
-        loop {
-            match time::timeout(Duration::from_secs(10), s.read(&mut buf)).await {
-                Err(_) => {
-                    assert!(false, "the connection stayed open");
-                    break;
-                }
-                Ok(Ok(0)) => break,
-                Ok(Ok(n)) => total += n,
-                Ok(Err(_)) => {
-                    reset = true;
-                    break;
-                }
-            }
-        }
-        // (Or reset: closed with PINGs unread, Windows resets the connection,
-        // and what came before the reset may be dropped unread.)
-        assert!(total > 0 || reset);
-    });
+    }
+    // (Or reset: closed with PINGs unread, Windows resets the connection,
+    // and what came before the reset may be dropped unread.)
+    assert!(total > 0 || reset);
 }

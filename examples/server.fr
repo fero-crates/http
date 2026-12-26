@@ -1,0 +1,55 @@
+//! Minimal async HTTP server and router example.
+//!
+//! Run with:
+//! `fero run --example server`
+//!
+//! Then test from another terminal:
+//! `fero run --example client -- http://127.0.0.1:8080/hello/fero`
+
+use std::time::Duration;
+
+use http::{Request, Response, Router, Server, StatusCode};
+
+async fn main() -> std::io::Result<()> {
+    let addr = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "127.0.0.1:8080".to_string());
+
+    let mut router = Router::new();
+    router
+        .route("GET /{$}", async |_req: Request| {
+            Response::from_string("Welcome to fero http!\n")
+        })
+        .route("GET /health", async |_req: Request| {
+            Response::from_string("ok\n")
+        })
+        .route("GET /hello/{name}", async |req: Request| {
+            let name = req.path_value("name").unwrap_or("world");
+            Response::from_string(format!("Hello, {}!\n", name))
+        })
+        .route("POST /echo", |mut req: Request| async move {
+            match req.bytes().await {
+                Ok(body) => Response::from_bytes(body),
+                Err(e) => Response::error(StatusCode::BAD_REQUEST, e.to_string().as_str()),
+            }
+        })
+        .not_found(async |req: Request| {
+            Response::error(
+                StatusCode::NOT_FOUND,
+                format!("no route for {}", req.path()).as_str(),
+            )
+        });
+
+    let server = Server::bind(addr.as_str())
+        .await?
+        .read_timeout(Some(Duration::from_secs(10)))
+        .write_timeout(Some(Duration::from_secs(10)));
+
+    println!("Listening on http://{}", server.local_addr());
+    server
+        .serve(move |req: Request| {
+            let router = router.clone();
+            async move { router.handle(req).await }
+        })
+        .await
+}

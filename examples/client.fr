@@ -1,0 +1,29 @@
+//! Minimal async HTTP client example.
+//!
+//! Run with:
+//! `fero run --example client -- https://example.com`
+
+use std::time::Duration;
+
+use http::Client;
+
+async fn main() -> Result<(), http::Error> {
+    let url = std::env::args()
+        .nth(1)
+        .unwrap_or_else(|| "https://example.com".to_string());
+
+    let client = Client::builder()
+        .timeout(Duration::from_secs(15))
+        .user_agent("fero-http-example/0.2")
+        .build()?;
+
+    let resp = client.get(url.as_str()).send().await?.error_for_status()?;
+    println!("{} {:?}", resp.status(), resp.version());
+    if let Some(ct) = resp.header("content-type") {
+        println!("Content-Type: {}", ct);
+    }
+
+    let body = resp.text().await?;
+    println!("Received {} bytes", body.len());
+    Ok(())
+}

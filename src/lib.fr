@@ -19,9 +19,9 @@
 //! body has been read to the end); [`Client::builder`] sets timeouts,
 //! default headers, redirects and TLS options.
 //!
-//! ```no_run
-//! async fn fetch() -> Result<(), http::Error> {
-//!     let body = http::get("https://www.rust-lang.org").await?.text().await?;
+//! ```fero,no_run
+//! async fn main() -> Result<(), http::Error> {
+//!     let body = http::get("https://example.com").await?.text().await?;
 //!     println!("body = {}", body);
 //!     Ok(())
 //! }
@@ -36,15 +36,23 @@
 //! [`Server`] made with [`Server::bind`] can also be configured, asked for
 //! the address it listens on, and closed. A [`Router`] picks a handler by
 //! the request's method and path.
+//!
+//! # Features
+//!
+//! - `json` *(enabled by default)*: JSON request and response helpers ([`Request::json`],
+//!   [`Response::json`], [`Response::from_json`], [`RequestBuilder::json`]) via `json` and `serde`.
 
 mod client;
 // js-wasm32: requests over fetch (docs/wasm.md).
 #[cfg(target_os = "js")]
 mod fetch;
+#[cfg(not(target_os = "js"))]
 mod h2;
 pub mod hpack;
 mod router;
+#[cfg(not(target_os = "js"))]
 mod server;
+#[cfg(not(target_os = "js"))]
 mod wire;
 
 use std::{
@@ -58,11 +66,26 @@ use std::{
     task::{Context, Poll},
 };
 
-pub use client::{Client, ClientBuilder, RequestBuilder, get, post};
+pub use client::{Client, ClientBuilder, IntoUrl, RequestBuilder, get, post};
 pub use router::Router;
+#[cfg(not(target_os = "js"))]
 pub use server::{Protocols, Server, serve};
+#[cfg(not(target_os = "js"))]
 pub use tls::Certificate;
 use url::Url;
+
+/// The request target of `u`: `"/path?query"`.
+pub(crate) fn target_of(u: &Url) -> String {
+    let mut s = u.path().to_string();
+    if s.is_empty() {
+        s.push('/');
+    }
+    if let Some(q) = u.query() {
+        s.push('?');
+        s.push_str(q);
+    }
+    s
+}
 
 /// The request method (verb) of an HTTP request.
 ///
@@ -797,11 +820,6 @@ impl Body {
         }
     }
 
-    /// Crate-internal alias for [`Body::as_bytes`].
-    pub(crate) fn as_bytes_opt(&self) -> Option<&[u8]> {
-        self.as_bytes()
-    }
-
     /// Takes the buffered bytes out of this body without copying (if buffered
     /// and unread from offset 0), leaving the body empty; returns `None` for
     /// streaming bodies.
@@ -933,7 +951,7 @@ impl Request {
     /// Creates a request with the method and URL, no headers, an empty
     /// body and version HTTP/1.1.
     pub fn new(method: Method, url: Url) -> Request {
-        let target = wire::target_of(&url);
+        let target = target_of(&url);
         Request {
             method,
             url,
@@ -1127,6 +1145,7 @@ impl Request {
     /// Returns an error of kind [`ErrorKind::Decode`] if the body is not
     /// valid JSON for `T`, and of kind [`ErrorKind::Io`] (or
     /// [`ErrorKind::Timeout`]) if reading it fails.
+    #[cfg(feature = "json")]
     pub async fn json<T: serde::DeserializeOwned>(&mut self) -> Result<T, Error> {
         let s = self.text().await?;
         match json::from_str::<T>(s.as_str()) {
@@ -1245,6 +1264,7 @@ impl Response {
     /// If `x` cannot be serialized, the response is a
     /// `500 Internal Server Error` with the error's message (see
     /// [`Response::error`]).
+    #[cfg(feature = "json")]
     pub fn from_json<T: serde::Serialize>(x: &T) -> Response {
         match json::to_string(x) {
             Ok(s) => Response::from_body(s).with_header("Content-Type", "application/json"),
@@ -1442,6 +1462,7 @@ impl Response {
     /// Returns an error of kind [`ErrorKind::Decode`] if the body is not
     /// valid JSON for `T`, and of kind [`ErrorKind::Io`] (or
     /// [`ErrorKind::Timeout`]) if reading it fails.
+    #[cfg(feature = "json")]
     pub async fn json<T: serde::DeserializeOwned>(self) -> Result<T, Error> {
         let s = self.text().await?;
         match json::from_str::<T>(s.as_str()) {
@@ -1530,9 +1551,49 @@ pub enum ErrorKind {
 /// The underlying error wrapped by [`Error`].
 pub(crate) enum Cause {
     Io(io::Error),
+    #[cfg(not(target_os = "js"))]
     Tls(tls::Error),
     Url(url::ParseError),
+    #[cfg(feature = "json")]
     Json(json::Error),
+}
+
+impl Cause {
+    #[cfg(all(not(target_os = "js"), feature = "json"))]
+    fn as_error(&self) -> &(dyn std::error::Error + 'static) {
+        match self {
+            Cause::Io(e) => e,
+            Cause::Tls(e) => e,
+            Cause::Url(e) => e,
+            Cause::Json(e) => e,
+        }
+    }
+
+    #[cfg(all(not(target_os = "js"), not(feature = "json")))]
+    fn as_error(&self) -> &(dyn std::error::Error + 'static) {
+        match self {
+            Cause::Io(e) => e,
+            Cause::Tls(e) => e,
+            Cause::Url(e) => e,
+        }
+    }
+
+    #[cfg(all(target_os = "js", feature = "json"))]
+    fn as_error(&self) -> &(dyn std::error::Error + 'static) {
+        match self {
+            Cause::Io(e) => e,
+            Cause::Url(e) => e,
+            Cause::Json(e) => e,
+        }
+    }
+
+    #[cfg(all(target_os = "js", not(feature = "json")))]
+    fn as_error(&self) -> &(dyn std::error::Error + 'static) {
+        match self {
+            Cause::Io(e) => e,
+            Cause::Url(e) => e,
+        }
+    }
 }
 
 /// The error type of the HTTP client and of reading a message's body.
@@ -1573,6 +1634,7 @@ impl Error {
         self
     }
 
+    #[cfg(not(target_os = "js"))]
     pub(crate) fn with_cause(mut self, cause: Cause) -> Error {
         self.cause = Some(cause);
         self
@@ -1664,6 +1726,7 @@ impl From<io::Error> for Error {
     }
 }
 
+#[cfg(not(target_os = "js"))]
 impl From<tls::Error> for Error {
     fn from(e: tls::Error) -> Error {
         let timed = std::error::Error::source(&e).is_some_and(|s| {
@@ -1690,6 +1753,7 @@ impl From<url::ParseError> for Error {
     }
 }
 
+#[cfg(feature = "json")]
 impl From<json::Error> for Error {
     fn from(e: json::Error) -> Error {
         let mut x = Error::new(ErrorKind::Decode, e.to_string());
@@ -1715,10 +1779,7 @@ impl std::error::Error for Error {
     /// The I/O, TLS, URL or JSON error this one came from, if any.
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match &self.cause {
-            Some(Cause::Io(e)) => Some(e),
-            Some(Cause::Tls(e)) => Some(e),
-            Some(Cause::Url(e)) => Some(e),
-            Some(Cause::Json(e)) => Some(e),
+            Some(c) => Some(c.as_error()),
             None => None,
         }
     }

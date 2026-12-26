@@ -78,7 +78,7 @@ pub(crate) async fn start(net: NetStream, key: &str) -> io::Result<ClientConn> {
 fn on_headers(c: &Arc<Core>, id: u32, fields: Vec<HeaderField>, end: bool) -> Result<(), H2Error> {
     let mut wakers: Vec<Waker> = Vec::new();
     let res = {
-        let mut state = c.mu.lock().unwrap();
+        let mut state = h2::lock(&c.mu);
         let Some(st) = state.streams.get(&id).cloned() else {
             if state.known(id) {
                 return Err(H2Error::Stream(id, h2::STREAM_CLOSED));
@@ -88,7 +88,7 @@ fn on_headers(c: &Arc<Core>, id: u32, fields: Vec<HeaderField>, end: bool) -> Re
                 "HEADERS on a stream not opened".to_string(),
             ));
         };
-        let mut sg = st.mu.lock().unwrap();
+        let mut sg = h2::lock(&st.mu);
         if sg.recv_end {
             return Err(H2Error::Stream(id, h2::STREAM_CLOSED));
         }
@@ -187,20 +187,20 @@ fn on_headers(c: &Arc<Core>, id: u32, fields: Vec<HeaderField>, end: bool) -> Re
 impl ClientConn {
     /// Whether this connection may take another request.
     pub(crate) fn usable(&self) -> bool {
-        let state = self.c.mu.lock().unwrap();
+        let state = h2::lock(&self.c.mu);
         state.refuses().is_none()
     }
 
     /// Whether this connection is closed for good.
     pub(crate) fn dead(&self) -> bool {
-        let state = self.c.mu.lock().unwrap();
+        let state = h2::lock(&self.c.mu);
         state.dead.is_some()
     }
 
     /// Closes the connection if no stream is open on it (sending GOAWAY first).
     pub(crate) fn close_if_idle(&self) {
         let idle = {
-            let state = self.c.mu.lock().unwrap();
+            let state = h2::lock(&self.c.mu);
             state.streams.is_empty() && state.dead.is_none()
         };
         if idle {
@@ -275,8 +275,8 @@ impl ClientConn {
                         if !refused(&c_tx, &st_tx) {
                             let mut wakers: Vec<Waker> = Vec::new();
                             {
-                                let mut state = c_tx.mu.lock().unwrap();
-                                let mut sg = st_tx.mu.lock().unwrap();
+                                let mut state = h2::lock(&c_tx.mu);
+                                let mut sg = h2::lock(&st_tx.mu);
                                 if sg.send_err.is_none() {
                                     sg.send_err = Some((e.kind(), e.to_string()));
                                 }
@@ -342,8 +342,8 @@ async fn wait_head(
         let mut wakers: Vec<Waker> = Vec::new();
         let mut should_poll_sleep = false;
         let res: Option<Result<(Vec<HeaderField>, Option<u64>, bool), TripError>> = {
-            let mut state = c.mu.lock().unwrap();
-            let mut sg = st.mu.lock().unwrap();
+            let mut state = h2::lock(&c.mu);
+            let mut sg = h2::lock(&st.mu);
             if let Some(head) = sg.head.take() {
                 Some(Ok((head, sg.want_len, sg.recv_end)))
             } else if sg.reset.is_some() || state.dead.is_some() {
@@ -388,8 +388,8 @@ async fn wait_head(
                 if let Poll::Ready(()) = Pin::new(s).poll(cx) {
                     let mut w2: Vec<Waker> = Vec::new();
                     {
-                        let mut state = c.mu.lock().unwrap();
-                        let mut sg = st.mu.lock().unwrap();
+                        let mut state = h2::lock(&c.mu);
+                        let mut sg = h2::lock(&st.mu);
                         c.reset_locked(&mut state, st, &mut sg, h2::CANCEL, true, &mut w2);
                     }
                     h2::wake_all(w2);
@@ -403,8 +403,8 @@ async fn wait_head(
 }
 
 fn refused(c: &Arc<Core>, st: &Arc<Stream>) -> bool {
-    let _cg = c.mu.lock().unwrap();
-    let sg = st.mu.lock().unwrap();
+    let _cg = h2::lock(&c.mu);
+    let sg = h2::lock(&st.mu);
     sg.reset == Some(h2::REFUSED_STREAM)
 }
 
@@ -456,8 +456,8 @@ async fn read_body_or_reset(
     let mut sleep = deadline.map(sleep_until);
     poll_fn(|cx: &mut std::task::Context| {
         {
-            let state = c.mu.lock().unwrap();
-            let mut sg = st.mu.lock().unwrap();
+            let state = h2::lock(&c.mu);
+            let mut sg = h2::lock(&st.mu);
             if sg.reset.is_some() || state.dead.is_some() {
                 return Poll::Ready(Err(io::Error::new(
                     io::ErrorKind::ConnectionReset,

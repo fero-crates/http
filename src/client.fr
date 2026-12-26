@@ -3,19 +3,29 @@
 // speaks HTTP/2 when the server chooses it by ALPN (as Go's and reqwest's):
 // one connection per origin then carries many concurrent requests.
 
+#[cfg(not(target_os = "js"))]
 use std::{
     io::{self, AsyncWriteExt, aio::BufReader},
     net::{IpAddr, SocketAddr, TcpStream, lookup_host},
-    sync::{Arc, LazyLock, Mutex, MutexGuard, Weak},
-    time::{Duration, Instant, timeout_at},
+    sync::{Mutex, MutexGuard, Weak},
+    time::timeout_at,
+};
+use std::{
+    sync::{Arc, LazyLock},
+    time::{Duration, Instant},
 };
 
 use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
+#[cfg(not(target_os = "js"))]
 use tls::{Certificate, TlsConnector};
-use url::{Host, Url};
+#[cfg(not(target_os = "js"))]
+use url::Host;
+use url::Url;
 
+use crate::{Body, Error, ErrorKind, HeaderMap, Method, Request, Response, Version, target_of};
+#[cfg(not(target_os = "js"))]
 use crate::{
-    Body, Cause, Error, ErrorKind, HeaderMap, Method, Request, Response, StatusCode, Version,
+    Cause, StatusCode,
     h2::client::{self as h2c, ClientConn, TripError},
     wire::{self, Incoming, NetStream},
 };
@@ -25,7 +35,7 @@ use crate::{
 ///
 /// The methods of [`Client`] (and the top-level [`get`] and [`post`] helpers)
 /// that take a URL take any of these.
-pub(crate) trait IntoUrl {
+pub trait IntoUrl {
     /// Converts the value to a `Url`.
     ///
     /// # Errors
@@ -100,6 +110,7 @@ pub async fn post<U: IntoUrl, B: Into<Body>>(url: U, body: B) -> Result<Response
 }
 
 // An idle HTTP/1.1 connection stored in the client pool.
+#[cfg(not(target_os = "js"))]
 struct IdleConn {
     key: String,
     conn: BufReader<NetStream>,
@@ -109,6 +120,7 @@ struct IdleConn {
 
 // Per-client connection pools (HTTP/1.1 idle connections and HTTP/2
 // multiplexed connections), shared across all clones of a `Client`.
+#[cfg(not(target_os = "js"))]
 struct Pool {
     idle: Vec<IdleConn>,
     h2: Vec<ClientConn>,
@@ -116,6 +128,7 @@ struct Pool {
     idle_timeout: Option<Duration>,
 }
 
+#[cfg(not(target_os = "js"))]
 impl Pool {
     fn new(max_idle: usize, idle_timeout: Option<Duration>) -> Pool {
         Pool {
@@ -146,6 +159,7 @@ impl Pool {
     }
 }
 
+#[cfg(not(target_os = "js"))]
 impl Drop for Pool {
     fn drop(&mut self) {
         self.idle.clear();
@@ -156,6 +170,7 @@ impl Drop for Pool {
     }
 }
 
+#[cfg(not(target_os = "js"))]
 fn lock_pool<'a>(m: &'a Mutex<Pool>) -> MutexGuard<'a, Pool> {
     match m.lock() {
         Ok(g) => g,
@@ -165,6 +180,7 @@ fn lock_pool<'a>(m: &'a Mutex<Pool>) -> MutexGuard<'a, Pool> {
 
 // Returns a keep-alive HTTP/1.1 connection to `pool`, pruning expired entries
 // and closing dropped connections outside the mutex lock.
+#[cfg(not(target_os = "js"))]
 fn put_idle(pool: &Arc<Mutex<Pool>>, key: String, conn: BufReader<NetStream>) {
     let (expired, rejected) = {
         let mut g = lock_pool(pool);
@@ -189,17 +205,25 @@ fn put_idle(pool: &Arc<Mutex<Pool>>, key: String, conn: BufReader<NetStream>) {
 
 struct ClientInner {
     timeout: Option<Duration>,
+    #[cfg(not(target_os = "js"))]
     connect_timeout: Option<Duration>,
-    tcp_keepalive: Option<Duration>,
     max_redirects: usize,
+    #[cfg(not(target_os = "js"))]
     user_agent: String,
     headers: HeaderMap,
+    #[cfg(not(target_os = "js"))]
     tls_roots: Vec<Certificate>,
+    #[cfg(not(target_os = "js"))]
     tls_built_in_roots: bool,
+    #[cfg(not(target_os = "js"))]
     tls_invalid_certs: bool,
+    #[cfg(not(target_os = "js"))]
     tls_invalid_hostnames: bool,
+    #[cfg(not(target_os = "js"))]
     http1_only: bool,
+    #[cfg(not(target_os = "js"))]
     h2_prior: bool,
+    #[cfg(not(target_os = "js"))]
     pool: Arc<Mutex<Pool>>,
 }
 
@@ -231,18 +255,27 @@ pub struct Client {
 #[derive(Clone)]
 pub struct ClientBuilder {
     timeout: Option<Duration>,
+    #[cfg(not(target_os = "js"))]
     connect_timeout: Option<Duration>,
-    tcp_keepalive: Option<Duration>,
     max_redirects: usize,
+    #[cfg(not(target_os = "js"))]
     user_agent: String,
     headers: HeaderMap,
+    #[cfg(not(target_os = "js"))]
     pool_max_idle: usize,
+    #[cfg(not(target_os = "js"))]
     pool_idle_timeout: Option<Duration>,
+    #[cfg(not(target_os = "js"))]
     tls_roots: Vec<Certificate>,
+    #[cfg(not(target_os = "js"))]
     tls_built_in_roots: bool,
+    #[cfg(not(target_os = "js"))]
     tls_invalid_certs: bool,
+    #[cfg(not(target_os = "js"))]
     tls_invalid_hostnames: bool,
+    #[cfg(not(target_os = "js"))]
     http1_only: bool,
+    #[cfg(not(target_os = "js"))]
     h2_prior: bool,
 }
 
@@ -274,15 +307,20 @@ impl ClientBuilder {
     ///
     /// There is none by default; connecting is bounded by
     /// [`ClientBuilder::timeout`] too, if set.
+    #[cfg(not(target_os = "js"))]
     pub fn connect_timeout(mut self, d: Duration) -> ClientBuilder {
         self.connect_timeout = Some(d);
         self
     }
 
     /// Sets the keep-alive probe period for the client's TCP connections
-    /// (`None`: off; default 30 seconds).
-    pub fn tcp_keepalive(mut self, period: Option<Duration>) -> ClientBuilder {
-        self.tcp_keepalive = period;
+    /// (`None`: off).
+    ///
+    /// Note: `std::net::TcpStream` does not yet expose TCP keep-alive socket
+    /// options, so this setting is currently accepted for compatibility and
+    /// has no effect on connections.
+    #[cfg(not(target_os = "js"))]
+    pub fn tcp_keepalive(self, _period: Option<Duration>) -> ClientBuilder {
         self
     }
 
@@ -308,6 +346,7 @@ impl ClientBuilder {
     ///
     /// A `User-Agent` in the default headers or in the request takes its
     /// place.
+    #[cfg(not(target_os = "js"))]
     pub fn user_agent(mut self, ua: &str) -> ClientBuilder {
         self.user_agent = ua.to_string();
         self
@@ -324,6 +363,7 @@ impl ClientBuilder {
 
     /// Sets how many idle HTTP/1.1 connections the client keeps open for
     /// reuse (32 by default; 0 keeps none).
+    #[cfg(not(target_os = "js"))]
     pub fn pool_max_idle(mut self, n: usize) -> ClientBuilder {
         self.pool_max_idle = n;
         self
@@ -332,12 +372,14 @@ impl ClientBuilder {
     /// Sets how long an idle HTTP/1.1 connection is kept for reuse (90
     /// seconds by default; `None`: until the server closes it). One idle
     /// longer is closed when the client next takes or returns a connection.
+    #[cfg(not(target_os = "js"))]
     pub fn pool_idle_timeout(mut self, d: Option<Duration>) -> ClientBuilder {
         self.pool_idle_timeout = d;
         self
     }
 
     /// Adds a root certificate to trust for https, besides the system's.
+    #[cfg(not(target_os = "js"))]
     pub fn add_root_certificate(mut self, cert: Certificate) -> ClientBuilder {
         self.tls_roots.push(cert);
         self
@@ -348,6 +390,7 @@ impl ClientBuilder {
     ///
     /// With `false`, only the certificates added with
     /// [`ClientBuilder::add_root_certificate`] are trusted.
+    #[cfg(not(target_os = "js"))]
     pub fn tls_built_in_root_certs(mut self, on: bool) -> ClientBuilder {
         self.tls_built_in_roots = on;
         self
@@ -360,6 +403,7 @@ impl ClientBuilder {
     ///
     /// With `true`, the server's certificate is not checked at all. Use it
     /// only for tests.
+    #[cfg(not(target_os = "js"))]
     pub fn danger_accept_invalid_certs(mut self, accept: bool) -> ClientBuilder {
         self.tls_invalid_certs = accept;
         self
@@ -367,6 +411,7 @@ impl ClientBuilder {
 
     /// Sets whether https accepts a server certificate made for another
     /// host name (`false` by default).
+    #[cfg(not(target_os = "js"))]
     pub fn danger_accept_invalid_hostnames(mut self, accept: bool) -> ClientBuilder {
         self.tls_invalid_hostnames = accept;
         self
@@ -374,6 +419,7 @@ impl ClientBuilder {
 
     /// Makes the client speak only HTTP/1.1: it does not offer HTTP/2 to
     /// https servers.
+    #[cfg(not(target_os = "js"))]
     pub fn http1_only(mut self) -> ClientBuilder {
         self.http1_only = true;
         self
@@ -383,12 +429,14 @@ impl ClientBuilder {
     /// first byte ("prior knowledge", RFC 9113 section 3.3).
     ///
     /// Over https, HTTP/2 is chosen by ALPN without this.
+    #[cfg(not(target_os = "js"))]
     pub fn http2_prior_knowledge(mut self) -> ClientBuilder {
         self.h2_prior = true;
         self
     }
 
     /// Builds the [`Client`].
+    #[cfg(not(target_os = "js"))]
     pub fn build(self) -> Result<Client, Error> {
         let pool = Arc::new(Mutex::new(Pool::new(
             self.pool_max_idle,
@@ -398,7 +446,6 @@ impl ClientBuilder {
             inner: Arc::new(ClientInner {
                 timeout: self.timeout,
                 connect_timeout: self.connect_timeout,
-                tcp_keepalive: self.tcp_keepalive,
                 max_redirects: self.max_redirects,
                 user_agent: self.user_agent,
                 headers: self.headers,
@@ -409,6 +456,18 @@ impl ClientBuilder {
                 http1_only: self.http1_only,
                 h2_prior: self.h2_prior,
                 pool,
+            }),
+        })
+    }
+
+    /// Builds the [`Client`].
+    #[cfg(target_os = "js")]
+    pub fn build(self) -> Result<Client, Error> {
+        Ok(Client {
+            inner: Arc::new(ClientInner {
+                timeout: self.timeout,
+                max_redirects: self.max_redirects,
+                headers: self.headers,
             }),
         })
     }
@@ -432,11 +491,11 @@ impl Client {
     }
 
     /// Returns a [`ClientBuilder`] to configure a client.
+    #[cfg(not(target_os = "js"))]
     pub fn builder() -> ClientBuilder {
         ClientBuilder {
             timeout: None,
             connect_timeout: None,
-            tcp_keepalive: Some(Duration::from_secs(30)),
             max_redirects: 10,
             user_agent: "fero-http/1.0".to_string(),
             headers: HeaderMap::new(),
@@ -448,6 +507,16 @@ impl Client {
             tls_invalid_hostnames: false,
             http1_only: false,
             h2_prior: false,
+        }
+    }
+
+    /// Returns a [`ClientBuilder`] to configure a client.
+    #[cfg(target_os = "js")]
+    pub fn builder() -> ClientBuilder {
+        ClientBuilder {
+            timeout: None,
+            max_redirects: 10,
+            headers: HeaderMap::new(),
         }
     }
 
@@ -519,6 +588,7 @@ impl Client {
     ///
     /// Responses still being read keep their connections until finished or
     /// dropped; HTTP/2 connections with active streams stay open.
+    #[cfg(not(target_os = "js"))]
     pub fn close_idle_connections(&self) {
         let (idle, h2_conns) = {
             let mut g = lock_pool(&self.inner.pool);
@@ -539,7 +609,7 @@ impl Client {
         mut req: Request,
         timeout: Option<Duration>,
     ) -> Result<Response, Error> {
-        let deadline = wire::after(timeout);
+        let deadline = timeout.map(|d| Instant::now() + d);
         let mut redirects = 0usize;
         loop {
             let replayable_body = req.body.as_bytes().is_some();
@@ -587,7 +657,7 @@ impl Client {
                 req.headers.remove("authorization");
                 req.headers.remove("cookie");
             }
-            req.target = wire::target_of(&next);
+            req.target = target_of(&next);
             req.url = next;
         }
     }
@@ -695,6 +765,7 @@ impl Client {
         }
     }
 
+    #[cfg(not(target_os = "js"))]
     async fn start_and_trip_h2(
         &self,
         net: NetStream,
@@ -727,6 +798,7 @@ impl Client {
     }
 
     // Finds a usable HTTP/2 connection to `key`, pruning dead ones.
+    #[cfg(not(target_os = "js"))]
     fn find_h2(&self, key: &str) -> Option<ClientConn> {
         let mut g = lock_pool(&self.inner.pool);
         g.h2.retain(|c: &ClientConn| -> bool { !c.dead() });
@@ -738,6 +810,7 @@ impl Client {
         None
     }
 
+    #[cfg(not(target_os = "js"))]
     fn add_h2(&self, cc: ClientConn) {
         let mut g = lock_pool(&self.inner.pool);
         g.h2.retain(|c: &ClientConn| -> bool { !c.dead() });
@@ -746,6 +819,7 @@ impl Client {
 
     // Executes `req` on an HTTP/2 connection: `Err(None)` means the stream was
     // refused before processing and may be retried on a new connection.
+    #[cfg(not(target_os = "js"))]
     async fn h2_trip(
         &self,
         cc: &ClientConn,
@@ -782,6 +856,7 @@ impl Client {
         }
     }
 
+    #[cfg(not(target_os = "js"))]
     fn request_head(&self, req: &Request, explicit_port: bool, host: &str, port: u16) -> String {
         let mut h = String::with_capacity(256);
         h.push_str(req.method.as_str());
@@ -832,6 +907,7 @@ impl Client {
         h
     }
 
+    #[cfg(not(target_os = "js"))]
     fn take_idle(&self, key: &str) -> Option<BufReader<NetStream>> {
         let (expired, found) = {
             let mut g = lock_pool(&self.inner.pool);
@@ -851,6 +927,7 @@ impl Client {
         found
     }
 
+    #[cfg(not(target_os = "js"))]
     async fn connect(
         &self,
         key: &str,
@@ -946,6 +1023,7 @@ impl Client {
 
     // Runs the async TLS handshake over `s` for `url`'s host, bounded by
     // `deadline`.
+    #[cfg(not(target_os = "js"))]
     async fn tls_handshake(
         &self,
         s: TcpStream,
@@ -996,6 +1074,7 @@ impl Client {
 
     // Executes one HTTP/1.1 request/response exchange on `conn`, returning the
     // connection to the pool when the response body reaches clean EOF.
+    #[cfg(not(target_os = "js"))]
     async fn round_trip(
         &self,
         mut conn: BufReader<NetStream>,
@@ -1083,6 +1162,7 @@ impl Client {
 }
 
 // Writes an HTTP/1.1 request head and body to `w` and flushes.
+#[cfg(not(target_os = "js"))]
 async fn write_request(w: &mut NetStream, head: &str, req: &mut Request) -> io::Result<()> {
     let chunked = req.body.len().is_none() && !req.headers.contains_key("content-length");
     // Coalesce the head and a short in-memory body into one write.
@@ -1114,6 +1194,7 @@ async fn write_request(w: &mut NetStream, head: &str, req: &mut Request) -> io::
 // Whether `req` may be sent again after failing on a reused connection:
 // only for idempotent methods (or with an idempotency key) and a replayable
 // in-memory body.
+#[cfg(not(target_os = "js"))]
 fn replayable(req: &Request) -> bool {
     let m = req.method.as_str();
     let idempotent = m == "GET"
@@ -1128,6 +1209,7 @@ fn replayable(req: &Request) -> bool {
 }
 
 // Parses `"HTTP/1.1 200 OK"` -> `(version, code)`.
+#[cfg(not(target_os = "js"))]
 fn parse_status_line(line: &str) -> Option<(Version, u16)> {
     let version = if line.starts_with("HTTP/1.1 ") {
         Version::HTTP_11
@@ -1187,7 +1269,7 @@ impl RequestBuilder {
                 q.append_pair(*k, *v);
             }
         }
-        self.req.target = wire::target_of(&self.req.url);
+        self.req.target = target_of(&self.req.url);
         self
     }
 
@@ -1238,6 +1320,7 @@ impl RequestBuilder {
     /// If `x` cannot be serialized, [`RequestBuilder::send`] or
     /// [`RequestBuilder::build`] returns an error of kind
     /// [`ErrorKind::Builder`].
+    #[cfg(feature = "json")]
     pub fn json<T: serde::Serialize>(mut self, x: &T) -> RequestBuilder {
         match json::to_string(x) {
             Ok(s) => {
@@ -1294,6 +1377,7 @@ impl RequestBuilder {
 }
 
 // Converts a `wire::HeadError` into an HTTP client `Error`.
+#[cfg(not(target_os = "js"))]
 fn head_error(e: wire::HeadError) -> Error {
     match e {
         wire::HeadError::Io(x) => Error::from(x),

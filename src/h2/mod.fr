@@ -14,7 +14,7 @@ use std::{
     },
     pin::Pin,
     sync::{
-        Arc, Mutex,
+        Arc, Mutex, MutexGuard,
         aio::{
             Notify,
             mpsc::{self, UnboundedReceiver, UnboundedSender},
@@ -128,6 +128,10 @@ pub(crate) fn wake_all(wakers: Vec<Waker>) {
     for w in wakers {
         w.wake();
     }
+}
+
+pub(crate) fn lock<'a, T>(m: &'a Mutex<T>) -> MutexGuard<'a, T> {
+    m.lock().unwrap_or_else(|e| e.into_inner())
 }
 
 // What went wrong: the connection's (GOAWAY with the code), a stream's
@@ -619,7 +623,7 @@ impl Core {
 
     // Queues bytes for the writer (leaf lock, never blocks).
     pub(crate) fn send(&self, b: Vec<u8>) {
-        let tx = self.tx.lock().unwrap();
+        let tx = lock(&self.tx);
         if let Some(sender) = &*tx {
             // Increment before send so writer_task cannot fetch_sub before we
             // fetch_add and underflow the unsigned counter to usize::MAX.
@@ -632,7 +636,7 @@ impl Core {
 
     // Drops the writer sender so the writer flushes queued frames and exits.
     pub(crate) fn close_writer(&self) {
-        let mut tx = self.tx.lock().unwrap();
+        let mut tx = lock(&self.tx);
         let _ = tx.take();
     }
 
@@ -722,9 +726,9 @@ impl Core {
         fields: &[HeaderField],
         end_stream: bool,
     ) -> Result<Arc<Stream>, String> {
-        let mut enc = self.hmu.lock().unwrap();
+        let mut enc = lock(&self.hmu);
         let (st, max) = {
-            let mut state = self.mu.lock().unwrap();
+            let mut state = lock(&self.mu);
             if let Some(why) = state.refuses() {
                 return Err(why);
             }
@@ -744,8 +748,8 @@ impl Core {
     // Queues a header block for stream id: HEADERS, then CONTINUATION frames,
     // at most the peer's frame size each; all queued together.
     pub(crate) fn write_headers(&self, id: u32, fields: &[HeaderField], end_stream: bool) {
-        let mut enc = self.hmu.lock().unwrap();
-        let max = self.mu.lock().unwrap().peer_max_frame;
+        let mut enc = lock(&self.hmu);
+        let max = lock(&self.mu).peer_max_frame;
         encode_and_send_headers(&mut enc, self, id, fields, end_stream, max);
     }
 
@@ -756,9 +760,9 @@ impl Core {
         st: &Arc<Stream>,
         fields: &[HeaderField],
     ) -> io::Result<()> {
-        let mut enc = self.hmu.lock().unwrap();
-        let mut state = self.mu.lock().unwrap();
-        let mut sg = st.mu.lock().unwrap();
+        let mut enc = lock(&self.hmu);
+        let mut state = lock(&self.mu);
+        let mut sg = lock(&st.mu);
         if let Some(e) = stream_error(&state, &sg) {
             return Err(e);
         }
@@ -829,8 +833,8 @@ impl Core {
     pub(crate) fn reset(&self, st: &Arc<Stream>, code: u32) {
         let mut wakers: Vec<Waker> = Vec::new();
         {
-            let mut state = self.mu.lock().unwrap();
-            let mut sg = st.mu.lock().unwrap();
+            let mut state = lock(&self.mu);
+            let mut sg = lock(&st.mu);
             self.reset_locked(&mut state, st, &mut sg, code, true, &mut wakers);
         }
         wake_all(wakers);
@@ -845,14 +849,14 @@ impl Core {
         self.close_notify.notify_waiters();
         wakers.append(&mut state.conn_send_waiters);
         for (_, st) in state.streams.iter() {
-            let mut sg = st.mu.lock().unwrap();
+            let mut sg = lock(&st.mu);
             sg.take_all_wakers(wakers);
         }
     }
 
     // Queues GOAWAY (code) once.
     pub(crate) fn goaway(&self, code: u32, msg: &str) {
-        let mut state = self.mu.lock().unwrap();
+        let mut state = lock(&self.mu);
         if !state.goaway_sent {
             state.goaway_sent = true;
             let mut p = u32_payload(if self.server { state.last_id } else { 0 });
@@ -867,7 +871,7 @@ impl Core {
     pub(crate) fn close(&self) {
         let mut wakers: Vec<Waker> = Vec::new();
         {
-            let mut state = self.mu.lock().unwrap();
+            let mut state = lock(&self.mu);
             self.fail_locked(&mut state, "connection closed", &mut wakers);
         }
         self.close_writer();
@@ -894,8 +898,8 @@ impl Core {
                 let mut wakers: Vec<Waker> = Vec::new();
                 let mut should_poll_sleep = false;
                 let res: Option<io::Result<usize>> = {
-                    let mut state = self.mu.lock().unwrap();
-                    let mut sg = st.mu.lock().unwrap();
+                    let mut state = lock(&self.mu);
+                    let mut sg = lock(&st.mu);
                     if let Some(e) = stream_error(&state, &sg) {
                         Some(Err(e))
                     } else if at == data.len() {
@@ -958,8 +962,8 @@ impl Core {
                         if let Poll::Ready(()) = Pin::new(s).poll(cx) {
                             let mut w2: Vec<Waker> = Vec::new();
                             {
-                                let mut state = self.mu.lock().unwrap();
-                                let mut sg = st.mu.lock().unwrap();
+                                let mut state = lock(&self.mu);
+                                let mut sg = lock(&st.mu);
                                 self.reset_locked(&mut state, st, &mut sg, CANCEL, true, &mut w2);
                             }
                             wake_all(w2);
@@ -1019,11 +1023,11 @@ impl Core {
                 Err(H2Error::Stream(id, code)) => {
                     let mut wakers: Vec<Waker> = Vec::new();
                     {
-                        let mut state = self.mu.lock().unwrap();
+                        let mut state = lock(&self.mu);
                         let st = state.streams.get(&id).cloned();
                         match st {
                             Some(s) => {
-                                let mut sg = s.mu.lock().unwrap();
+                                let mut sg = lock(&s.mu);
                                 self.reset_locked(&mut state, &s, &mut sg, code, true, &mut wakers);
                             }
                             None => {
@@ -1038,7 +1042,7 @@ impl Core {
                     let why = format!("{}: {}", code_name(code), msg);
                     let mut wakers: Vec<Waker> = Vec::new();
                     {
-                        let mut state = self.mu.lock().unwrap();
+                        let mut state = lock(&self.mu);
                         self.fail_locked(&mut state, why.as_str(), &mut wakers);
                     }
                     wake_all(wakers);
@@ -1057,7 +1061,7 @@ impl Core {
                 Err(H2Error::Io(e)) => {
                     let mut wakers: Vec<Waker> = Vec::new();
                     let why = {
-                        let mut state = self.mu.lock().unwrap();
+                        let mut state = lock(&self.mu);
                         let why = match &state.dead {
                             Some(d) => d.clone(),
                             None => e.to_string(),
@@ -1124,12 +1128,12 @@ impl Core {
             RST_STREAM => {
                 let mut wakers: Vec<Waker> = Vec::new();
                 let res = {
-                    let mut state = self.mu.lock().unwrap();
+                    let mut state = lock(&self.mu);
                     if !state.known(f.stream) {
                         Err(conn_err(PROTOCOL_ERROR, "RST_STREAM on an idle stream"))
                     } else {
                         if let Some(st) = state.streams.get(&f.stream).cloned() {
-                            let mut sg = st.mu.lock().unwrap();
+                            let mut sg = lock(&st.mu);
                             self.reset_locked(
                                 &mut state,
                                 &st,
@@ -1157,7 +1161,7 @@ impl Core {
                 let last = be32(f.payload.as_slice(), 0) & 0x7fffffff;
                 let mut wakers: Vec<Waker> = Vec::new();
                 {
-                    let mut state = self.mu.lock().unwrap();
+                    let mut state = lock(&self.mu);
                     state.goaway = Some(last);
                     // (Client) streams the server will not answer: refused, so
                     // requests may be retried on another connection.
@@ -1170,7 +1174,7 @@ impl Core {
                         }
                     }
                     for st in refused.iter() {
-                        let mut sg = st.mu.lock().unwrap();
+                        let mut sg = lock(&st.mu);
                         self.reset_locked(
                             &mut state,
                             st,
@@ -1188,7 +1192,7 @@ impl Core {
                 let inc = (be32(f.payload.as_slice(), 0) & 0x7fffffff) as i64;
                 let mut wakers: Vec<Waker> = Vec::new();
                 let r = {
-                    let mut state = self.mu.lock().unwrap();
+                    let mut state = lock(&self.mu);
                     self.on_window_update_locked(&mut state, f.stream, inc, &mut wakers)
                 };
                 wake_all(wakers);
@@ -1232,7 +1236,7 @@ impl Core {
         if inc == 0 {
             return Err(H2Error::Stream(id, PROTOCOL_ERROR));
         }
-        let mut sg = st.mu.lock().unwrap();
+        let mut sg = lock(&st.mu);
         if sg.send_window + inc > MAX_WINDOW {
             return Err(H2Error::Stream(id, FLOW_CONTROL_ERROR));
         }
@@ -1254,7 +1258,7 @@ impl Core {
         let mut table: Option<usize> = None;
         let mut wakers: Vec<Waker> = Vec::new();
         let res: Result<(), H2Error> = {
-            let mut state = self.mu.lock().unwrap();
+            let mut state = lock(&self.mu);
             let mut err: Option<H2Error> = None;
             while k < p.len() {
                 let id = be16(p, k);
@@ -1282,7 +1286,7 @@ impl Core {
                         let d = v as i64 - state.peer_stream_window;
                         state.peer_stream_window = v as i64;
                         for (_, st) in state.streams.iter() {
-                            let mut sg = st.mu.lock().unwrap();
+                            let mut sg = lock(&st.mu);
                             if sg.send_window + d > MAX_WINDOW {
                                 err =
                                     Some(conn_err(FLOW_CONTROL_ERROR, "stream window past 2^31-1"));
@@ -1319,7 +1323,7 @@ impl Core {
         res?;
         // (hmu before mu where both are held: acquire hmu outside mu.)
         if let Some(n) = table {
-            let mut enc = self.hmu.lock().unwrap();
+            let mut enc = lock(&self.hmu);
             enc.set_max_dynamic_table_size_limit(n);
         }
         self.send(frame(SETTINGS, ACK, 0, &[]));
@@ -1329,7 +1333,7 @@ impl Core {
     fn on_data(&self, f: Frame) -> Result<(), H2Error> {
         let mut wake: Option<Waker> = None;
         let res = {
-            let mut state = self.mu.lock().unwrap();
+            let mut state = lock(&self.mu);
             let flow = f.flow as i64;
             if flow > state.recv_window {
                 return Err(conn_err(
@@ -1346,7 +1350,7 @@ impl Core {
                 self.give_back_conn_locked(&mut state, flow);
                 return Err(H2Error::Stream(f.stream, STREAM_CLOSED));
             };
-            let mut sg = st.mu.lock().unwrap();
+            let mut sg = lock(&st.mu);
             if sg.recv_end {
                 self.give_back_conn_locked(&mut state, flow);
                 return Err(H2Error::Stream(f.stream, STREAM_CLOSED));
@@ -1403,7 +1407,7 @@ impl Core {
         std::task::spawn(async move {
             loop {
                 let wait_for = {
-                    let state = c.mu.lock().unwrap();
+                    let state = lock(&c.mu);
                     if state.dead.is_some() {
                         return;
                     }
@@ -1570,7 +1574,7 @@ async fn writer_task(
         if let Err(e) = w.write_all(b.as_slice()).await {
             let mut wakers: Vec<Waker> = Vec::new();
             {
-                let mut state = c.mu.lock().unwrap();
+                let mut state = lock(&c.mu);
                 c.fail_locked(&mut state, e.to_string().as_str(), &mut wakers);
             }
             c.close_writer();
@@ -1580,7 +1584,7 @@ async fn writer_task(
         if let Err(e) = w.flush().await {
             let mut wakers: Vec<Waker> = Vec::new();
             {
-                let mut state = c.mu.lock().unwrap();
+                let mut state = lock(&c.mu);
                 c.fail_locked(&mut state, e.to_string().as_str(), &mut wakers);
             }
             c.close_writer();
@@ -1631,8 +1635,8 @@ impl AsyncRead for BodyReader {
         let mut wakers: Vec<Waker> = Vec::new();
         let mut should_poll_sleep = false;
         let res: Option<io::Result<()>> = {
-            let mut state = this.c.mu.lock().unwrap();
-            let mut sg = this.st.mu.lock().unwrap();
+            let mut state = lock(&this.c.mu);
+            let mut sg = lock(&this.st.mu);
             if sg.pos < sg.buf.len() {
                 let n = std::cmp::min(buf.remaining(), sg.buf.len() - sg.pos);
                 buf.put_slice(&sg.buf[sg.pos..sg.pos + n]);
@@ -1680,8 +1684,8 @@ impl AsyncRead for BodyReader {
                 if let Poll::Ready(()) = Pin::new(s).poll(cx) {
                     let mut w2: Vec<Waker> = Vec::new();
                     {
-                        let mut state = this.c.mu.lock().unwrap();
-                        let mut sg = this.st.mu.lock().unwrap();
+                        let mut state = lock(&this.c.mu);
+                        let mut sg = lock(&this.st.mu);
                         this.c
                             .reset_locked(&mut state, &this.st, &mut sg, CANCEL, true, &mut w2);
                     }
@@ -1698,8 +1702,8 @@ impl std::ops::Drop for BodyReader {
     fn drop(&mut self) {
         let mut wakers: Vec<Waker> = Vec::new();
         {
-            let mut state = self.c.mu.lock().unwrap();
-            let mut sg = self.st.mu.lock().unwrap();
+            let mut state = lock(&self.c.mu);
+            let mut sg = lock(&self.st.mu);
             sg.read_waker = None;
             if self.cancel_on_drop && (!sg.recv_end || !sg.sent_end) && sg.reset.is_none() {
                 self.c

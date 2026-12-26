@@ -327,7 +327,7 @@ impl Server {
                         me.conn(stream, remote, h).await;
                     });
                 }
-                Some(Err(e)) => {
+                Some(Err(_)) => {
                     if self.closed.load(Ordering::SeqCst) {
                         return Ok(());
                     }
@@ -338,7 +338,6 @@ impl Server {
                     } else {
                         delay * 2
                     };
-                    std::io::eprintln!("http: accept error: {}; retrying in {:?}", e, delay);
                     std::time::sleep(delay).await;
                 }
             }
@@ -627,7 +626,7 @@ impl Server {
                 Some(inner) => inner,
                 None => {
                     let s = slot.unwrap();
-                    let Some(st) = s.lock().unwrap().take() else {
+                    let Some(st) = s.lock().unwrap_or_else(|e| e.into_inner()).take() else {
                         break;
                     };
                     let mut inc = wire::Incoming::from_state(st).with_deadline(read_dl);

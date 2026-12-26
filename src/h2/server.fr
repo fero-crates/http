@@ -67,7 +67,7 @@ struct HandlerGuard {
 
 impl std::ops::Drop for HandlerGuard {
     fn drop(&mut self) {
-        let mut state = self.c.mu.lock().unwrap();
+        let mut state = h2::lock(&self.c.mu);
         state.handlers -= 1;
         if state.handlers == 0 && state.streams.is_empty() {
             state.idle_since = Instant::now();
@@ -129,10 +129,10 @@ fn on_headers(
 ) -> Result<(), H2Error> {
     let mut wakers: Vec<Waker> = Vec::new();
     let st_opt: Option<Arc<Stream>> = {
-        let mut state = c.mu.lock().unwrap();
+        let mut state = h2::lock(&c.mu);
         if let Some(st) = state.streams.get(&id).cloned() {
             // Trailers: they end the stream (and are dropped).
-            let mut sg = st.mu.lock().unwrap();
+            let mut sg = h2::lock(&st.mu);
             if !end || sg.recv_end {
                 return Err(H2Error::Stream(id, h2::PROTOCOL_ERROR));
             }
@@ -231,8 +231,8 @@ fn on_headers(
 fn finish_request_stream(c: &Arc<Core>, st: &Arc<Stream>) {
     let mut wakers: Vec<Waker> = Vec::new();
     {
-        let mut state = c.mu.lock().unwrap();
-        let mut sg = st.mu.lock().unwrap();
+        let mut state = h2::lock(&c.mu);
+        let mut sg = h2::lock(&st.mu);
         if !sg.recv_end && sg.reset.is_none() {
             c.reset_locked(&mut state, st, &mut sg, h2::NO_ERROR, true, &mut wakers);
         } else if sg.buf.len() > sg.pos {
@@ -359,8 +359,8 @@ fn request(
     req.version = Version::HTTP_2;
     req.headers = headers;
     {
-        let _cg = c.mu.lock().unwrap();
-        let mut sg = st.mu.lock().unwrap();
+        let _cg = h2::lock(&c.mu);
+        let mut sg = h2::lock(&st.mu);
         sg.want_len = want;
     }
     req.body = if end {
@@ -417,8 +417,8 @@ async fn answer(c: &Arc<Core>, st: &Arc<Stream>, resp: &mut Response, is_head: b
     };
     c.write_headers(st.id, fields.as_slice(), empty);
     if empty {
-        let mut state = c.mu.lock().unwrap();
-        let mut sg = st.mu.lock().unwrap();
+        let mut state = h2::lock(&c.mu);
+        let mut sg = h2::lock(&st.mu);
         c.sent_end_locked(&mut state, st, &mut sg);
         return;
     }

@@ -13,7 +13,6 @@ use std::{
 };
 
 use tls::TlsStream;
-use url::Url;
 
 use crate::{Body, HeaderMap, StatusCode, bytes_to_string_lossy, is_token};
 
@@ -151,19 +150,6 @@ impl AsyncWrite for NetStream {
             NetStream::Tls(s) => Pin::new(&mut **s).poll_shutdown(cx),
         }
     }
-}
-
-/// The request target of `u`: `"/path?query"`.
-pub(crate) fn target_of(u: &Url) -> String {
-    let mut s = u.path().to_string();
-    if s.is_empty() {
-        s.push('/');
-    }
-    if let Some(q) = u.query() {
-        s.push('?');
-        s.push_str(q);
-    }
-    s
 }
 
 fn bad(msg: &'static str) -> io::Error {
@@ -1146,7 +1132,7 @@ pub(crate) async fn write_body<W: AsyncWrite + Unpin>(
     body: &mut Body,
     chunked: bool,
 ) -> io::Result<()> {
-    if let Some(b) = body.as_bytes_opt() {
+    if let Some(b) = body.as_bytes() {
         if b.is_empty() {
             if chunked {
                 w.write_all(b"0\r\n\r\n").await?;
