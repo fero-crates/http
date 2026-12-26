@@ -54,6 +54,7 @@ use std::{
     net::SocketAddr,
     pin::Pin,
     str::FromStr,
+    sync::{Arc, Mutex},
     task::{Context, Poll},
 };
 
@@ -1184,6 +1185,7 @@ pub struct Response {
     pub(crate) status: StatusCode,
     pub(crate) version: Version,
     pub(crate) headers: HeaderMap,
+    pub(crate) trailers: Arc<Mutex<HeaderMap>>,
     pub(crate) body: Body,
     pub(crate) url: Option<Url>,
 }
@@ -1197,6 +1199,7 @@ impl Response {
             status,
             version: Version::HTTP_11,
             headers: HeaderMap::new(),
+            trailers: Arc::new(Mutex::new(HeaderMap::new())),
             body: Body::empty(),
             url: None,
         }
@@ -1276,6 +1279,45 @@ impl Response {
     pub fn with_header(mut self, name: &str, value: &str) -> Response {
         self.headers.append(name, value);
         self
+    }
+
+    /// Appends a trailing header `name` to be sent after the response body on
+    /// HTTP/2 connections and returns the response for chaining.
+    pub fn with_trailer(self, name: &str, value: &str) -> Response {
+        let mut t = match self.trailers.lock() {
+            Ok(g) => g,
+            Err(p) => p.into_inner(),
+        };
+        t.append(name, value);
+        drop(t);
+        self
+    }
+
+    /// Attaches a shared trailing-headers map that a streaming response body
+    /// may populate before reaching EOF on HTTP/2 connections (ignored on
+    /// HTTP/1.1), and returns the response for chaining.
+    pub fn with_trailers_handle(mut self, trailers: Arc<Mutex<HeaderMap>>) -> Response {
+        self.trailers = trailers;
+        self
+    }
+
+    /// Returns a snapshot of the response's trailing headers.
+    ///
+    /// For a received HTTP/2 response, trailers are populated once the response
+    /// body has been read to EOF.
+    pub fn trailers(&self) -> HeaderMap {
+        match self.trailers.lock() {
+            Ok(t) => t.clone(),
+            Err(p) => p.into_inner().clone(),
+        }
+    }
+
+    /// Returns a clone of the shared trailing-headers handle.
+    ///
+    /// This allows streaming consumers that take ownership of the response body
+    /// via [`Response::into_body`] to inspect received trailers after EOF.
+    pub fn trailers_handle(&self) -> Arc<Mutex<HeaderMap>> {
+        self.trailers.clone()
     }
 
     /// Replaces the response's body and returns it for chaining.

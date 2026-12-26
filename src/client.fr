@@ -542,6 +542,7 @@ impl Client {
         let deadline = wire::after(timeout);
         let mut redirects = 0usize;
         loop {
+            let replayable_body = req.body.as_bytes().is_some();
             let resp = self.send_once(&mut req, deadline).await?;
             let code = resp.status.as_u16();
             let loc_opt = resp.headers.get("location").map(|l| l.to_string());
@@ -560,7 +561,7 @@ impl Client {
             }
             redirects += 1;
             let keep_body = code == 307 || code == 308;
-            if keep_body && req.body.as_bytes().is_none() {
+            if keep_body && !replayable_body {
                 return Ok(resp);
             }
             // Drain a short redirect body so the connection returns to the

@@ -401,7 +401,20 @@ async fn answer(c: &Arc<Core>, st: &Arc<Stream>, resp: &mut Response, is_head: b
         }
         fields.push(HeaderField::new(k.as_str(), v.as_str()));
     }
-    let empty = is_head || no_body || resp.body.len().is_some_and(|n| n == 0);
+    let has_bytes = resp.body.as_bytes().is_some();
+    let buffered_trailers = if !is_head && !no_body && has_bytes {
+        let valid = collect_valid_trailers(&resp.trailers());
+        if valid.is_empty() { None } else { Some(valid) }
+    } else {
+        None
+    };
+    let empty = if is_head || no_body {
+        true
+    } else if has_bytes {
+        resp.body.len().is_some_and(|n| n == 0) && buffered_trailers.is_none()
+    } else {
+        false
+    };
     c.write_headers(st.id, fields.as_slice(), empty);
     if empty {
         let mut state = c.mu.lock().unwrap();
@@ -409,23 +422,64 @@ async fn answer(c: &Arc<Core>, st: &Arc<Stream>, resp: &mut Response, is_head: b
         c.sent_end_locked(&mut state, st, &mut sg);
         return;
     }
-    let has_bytes = resp.body.as_bytes().is_some();
     let r = if has_bytes {
         let b = resp.body.as_bytes().unwrap();
-        c.write_data(st, b, true, None).await
+        match buffered_trailers {
+            Some(trailer_fields) => {
+                let data_res = if !b.is_empty() {
+                    c.write_data(st, b, false, None).await
+                } else {
+                    Ok(())
+                };
+                match data_res {
+                    Ok(()) => c.write_trailers(st, trailer_fields.as_slice()),
+                    Err(e) => Err(e),
+                }
+            }
+            None => c.write_data(st, b, true, None).await,
+        }
     } else {
-        send_body(c, st, &mut resp.body).await
+        send_body(c, st, &mut resp.body, &resp.trailers).await
     };
     if r.is_err() {
         c.reset(st, h2::INTERNAL_ERROR);
     }
 }
 
-async fn send_body(c: &Arc<Core>, st: &Arc<Stream>, body: &mut Body) -> io::Result<()> {
+fn collect_valid_trailers(trailers: &HeaderMap) -> Vec<HeaderField> {
+    let mut fields: Vec<HeaderField> = Vec::new();
+    for (k, v) in trailers.iter() {
+        let name = k.as_str();
+        if name.starts_with(':') || name == "te" || h2::connection_specific(name) {
+            continue;
+        }
+        let field = HeaderField::new(name, v.as_str());
+        if !h2::valid_field(&field) {
+            continue;
+        }
+        fields.push(field);
+    }
+    fields
+}
+
+async fn send_body(
+    c: &Arc<Core>,
+    st: &Arc<Stream>,
+    body: &mut Body,
+    trailers: &Arc<std::sync::Mutex<HeaderMap>>,
+) -> io::Result<()> {
     let mut buf = std::vec::from_elem(0u8, 16384);
     loop {
         let n = body.read(buf.as_mut_slice()).await?;
         if n == 0 {
+            let snap = match trailers.lock() {
+                Ok(t) => t.clone(),
+                Err(p) => p.into_inner().clone(),
+            };
+            let fields = collect_valid_trailers(&snap);
+            if !fields.is_empty() {
+                return c.write_trailers(st, fields.as_slice());
+            }
             return c.end_stream(st, None).await;
         }
         c.write_data(st, &buf[..n], false, None).await?;

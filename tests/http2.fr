@@ -480,6 +480,214 @@ fn frames_by_hand() {
     });
 }
 
+#[test]
+fn trailers_and_full_duplex_streaming() {
+    use std::sync::aio::mpsc;
+
+    struct ChanReader {
+        rx: mpsc::UnboundedReceiver<Vec<u8>>,
+        cur: Vec<u8>,
+        pos: usize,
+        done: bool,
+    }
+
+    impl ChanReader {
+        pub fn new(rx: mpsc::UnboundedReceiver<Vec<u8>>) -> ChanReader {
+            ChanReader {
+                rx,
+                cur: Vec::new(),
+                pos: 0,
+                done: false,
+            }
+        }
+    }
+
+    impl AsyncRead for ChanReader {
+        fn poll_read(
+            self: Pin<&mut Self>,
+            cx: &mut Context,
+            buf: &mut ReadBuf,
+        ) -> Poll<io::Result<()>> {
+            let this = Pin::get_mut(self);
+            loop {
+                if this.pos < this.cur.len() {
+                    let avail = this.cur.len() - this.pos;
+                    let n = if buf.remaining() < avail {
+                        buf.remaining()
+                    } else {
+                        avail
+                    };
+                    buf.put_slice(&this.cur[this.pos..this.pos + n]);
+                    this.pos += n;
+                    return Poll::Ready(Ok(()));
+                }
+                if this.done {
+                    return Poll::Ready(Ok(()));
+                }
+                match this.rx.poll_recv(cx) {
+                    Poll::Ready(Some(chunk)) => {
+                        this.cur = chunk;
+                        this.pos = 0;
+                    }
+                    Poll::Ready(None) => {
+                        this.done = true;
+                        return Poll::Ready(Ok(()));
+                    }
+                    Poll::Pending => return Poll::Pending,
+                }
+            }
+        }
+    }
+
+    block_on(async {
+        let mut protos = Protocols::default();
+        protos.set_unencrypted_http2(true);
+        let srv = Server::bind("127.0.0.1:0").await.unwrap().protocols(protos);
+        let addr = srv.local_addr();
+        let srv_handle = srv.clone();
+        task::spawn(async move {
+            let _ = srv_handle
+                .serve(async |mut req: Request| -> Response {
+                    let path = req.path().to_string();
+                    if path == "/static-trailers" {
+                        return Response::from_bytes(b"hello".to_vec())
+                            .with_header("content-type", "application/grpc")
+                            .with_trailer("grpc-status", "0")
+                            .with_trailer("x-custom-trailer", "ok");
+                    }
+                    if path == "/duplex" {
+                        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+                        let trailers = Arc::new(Mutex::new(http::HeaderMap::new()));
+                        let trailers_bg = trailers.clone();
+                        task::spawn(async move {
+                            let mut buf = [0u8; 64];
+                            let mut count = 0usize;
+                            loop {
+                                match req.body_mut().read(&mut buf).await {
+                                    Ok(0) => break,
+                                    Ok(n) => {
+                                        count += 1;
+                                        let mut out = b"echo:".to_vec();
+                                        out.extend_from_slice(&buf[..n]);
+                                        let _ = tx.send(out);
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                            if let Ok(mut tr) = trailers_bg.lock() {
+                                tr.append("grpc-status", "0");
+                                tr.append("x-chunks", count.to_string().as_str());
+                            }
+                        });
+                        return Response::from_reader(ChanReader::new(rx), None)
+                            .with_header("content-type", "application/grpc")
+                            .with_trailers_handle(trailers);
+                    }
+                    if path == "/early-reply" {
+                        // Reply immediately with body + trailers WITHOUT reading the client's
+                        // streaming request body -> server sends RST_STREAM(NO_ERROR) after
+                        // END_STREAM.
+                        return Response::from_bytes(b"early-body".to_vec())
+                            .with_trailer("grpc-status", "7")
+                            .with_trailer("grpc-message", "denied");
+                    }
+                    if path == "/zero-len-stream" {
+                        return Response::from_reader(MemReader::new(Vec::new()), Some(0))
+                            .with_trailer("grpc-status", "0");
+                    }
+                    if path == "/no-content" {
+                        return Response::new(StatusCode::NO_CONTENT)
+                            .with_trailer("x-ignored", "1");
+                    }
+                    Response::new(StatusCode::NOT_FOUND)
+                })
+                .await;
+        });
+
+        let client = Client::builder().http2_prior_knowledge().build().unwrap();
+
+        // 1. Static response trailers
+        let resp = client
+            .post(format!("http://{}/static-trailers", addr))
+            .body(Vec::new())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.version(), Version::HTTP_2);
+        let tr_handle = resp.trailers_handle();
+        let body = resp.bytes().await.unwrap();
+        assert_eq!(body, b"hello");
+        let tr = tr_handle.lock().unwrap().clone();
+        assert_eq!(tr.get("grpc-status"), Some("0"));
+        assert_eq!(tr.get("x-custom-trailer"), Some("ok"));
+
+        // 2. Full-duplex streaming + deferred response trailers
+        let (req_tx, req_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        req_tx.send(b"ping1".to_vec()).unwrap();
+        let mut resp2 = client
+            .post(format!("http://{}/duplex", addr))
+            .body(Body::from_reader(ChanReader::new(req_rx)))
+            .send()
+            .await
+            .unwrap();
+        // Read first echoed chunk BEFORE closing the request stream (proves full-duplex!).
+        let mut first = [0u8; 32];
+        let n1 = resp2.body_mut().read(&mut first).await.unwrap();
+        assert_eq!(&first[..n1], b"echo:ping1");
+
+        // Now send a second chunk and close the request stream.
+        req_tx.send(b"ping2".to_vec()).unwrap();
+        drop(req_tx);
+
+        let mut rest = Vec::new();
+        resp2.body_mut().read_to_end(&mut rest).await.unwrap();
+        assert_eq!(rest, b"echo:ping2");
+        let tr2 = resp2.trailers();
+        assert_eq!(tr2.get("grpc-status"), Some("0"));
+        assert!(tr2.get("x-chunks").is_some());
+
+        // 3. Server early reply + RST_STREAM(NO_ERROR) must NOT discard response body (RFC 9113
+        //    §8.1)
+        let (_hold_tx, hold_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let early_resp = client
+            .post(format!("http://{}/early-reply", addr))
+            .body(Body::from_reader(ChanReader::new(hold_rx)))
+            .send()
+            .await
+            .unwrap();
+        let early_tr_h = early_resp.trailers_handle();
+        // Give RST_STREAM(NO_ERROR) a moment to arrive before reading body
+        time::sleep(Duration::from_millis(20)).await;
+        let early_body = early_resp.bytes().await.unwrap();
+        assert_eq!(early_body, b"early-body");
+        let early_tr = early_tr_h.lock().unwrap().clone();
+        assert_eq!(early_tr.get("grpc-status"), Some("7"));
+        assert_eq!(early_tr.get("grpc-message"), Some("denied"));
+
+        // 4. Streaming body with known length 0 still delivers trailers
+        let zresp = client
+            .post(format!("http://{}/zero-len-stream", addr))
+            .body(Vec::new())
+            .send()
+            .await
+            .unwrap();
+        let ztr_h = zresp.trailers_handle();
+        assert!(zresp.bytes().await.unwrap().is_empty());
+        assert_eq!(ztr_h.lock().unwrap().get("grpc-status"), Some("0"));
+
+        // 5. 204 No Content never sends trailers/DATA
+        let nc = client
+            .get(format!("http://{}/no-content", addr))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(nc.status(), StatusCode::NO_CONTENT);
+        assert!(nc.bytes().await.unwrap().is_empty());
+
+        srv.close();
+    });
+}
+
 const ROOT: &str = "-----BEGIN CERTIFICATE-----
 MIIBojCCASigAwIBAgIBATAKBggqhkjOPQQDAzAZMRcwFQYDVQQDEw5uYXZpIHRl
 c3Qgcm9vdDAgFw0yNjExMjQxNTM2MDFaGA8yMTI2MTAzMTE2MzYwMVowGTEXMBUG

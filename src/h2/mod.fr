@@ -26,6 +26,7 @@ use std::{
 };
 
 use crate::{
+    HeaderMap,
     hpack::{Decoder, Encoder, HeaderField},
     wire::NetStream,
 };
@@ -422,8 +423,11 @@ pub(crate) struct StreamState {
     pub(crate) sent_end: bool,
     // RST_STREAM sent or received: its code.
     pub(crate) reset: Option<u32>,
+    // Local request-body send error (preserves TimedOut / I/O kind for caller).
+    pub(crate) send_err: Option<(io::ErrorKind, String)>,
     // (Client) the response's head when it comes (1xx heads skipped).
     pub(crate) head: Option<Vec<HeaderField>>,
+    pub(crate) head_received: bool,
     // Wakers for async tasks waiting on this stream.
     pub(crate) read_waker: Option<Waker>,
     pub(crate) head_waker: Option<Waker>,
@@ -448,6 +452,7 @@ impl StreamState {
 pub(crate) struct Stream {
     pub(crate) id: u32,
     pub(crate) mu: Mutex<StreamState>,
+    pub(crate) trailers: Arc<Mutex<HeaderMap>>,
 }
 
 /// Connection-level mutable state protected by `Core::mu`.
@@ -652,11 +657,14 @@ impl Core {
                 send_window: state.peer_stream_window,
                 sent_end,
                 reset: None,
+                send_err: None,
                 head: None,
+                head_received: false,
                 read_waker: None,
                 head_waker: None,
                 send_waker: None,
             }),
+            trailers: Arc::new(Mutex::new(HeaderMap::new())),
         });
         state.streams.insert(id, st.clone());
         st
@@ -664,7 +672,8 @@ impl Core {
 
     // (Under mu + st.mu.) The stream leaves the table once both sides ended or
     // it was reset; unread bytes on a reset stream go back to the connection
-    // window.
+    // window, except when the response already ended cleanly and the peer sent
+    // RST_STREAM(NO_ERROR) per RFC 9113 §8.1.
     pub(crate) fn retire_locked(
         &self,
         state: &mut ConnState,
@@ -677,7 +686,10 @@ impl Core {
         if state.streams.remove(&st.id).is_none() {
             return;
         }
-        if sg.reset.is_some() && sg.buf.len() > sg.pos {
+        if sg.reset.is_some()
+            && !(sg.recv_end && sg.reset == Some(NO_ERROR))
+            && sg.buf.len() > sg.pos
+        {
             let unread = (sg.buf.len() - sg.pos) as i64;
             sg.buf = Vec::new();
             sg.pos = 0;
@@ -737,6 +749,25 @@ impl Core {
         encode_and_send_headers(&mut enc, self, id, fields, end_stream, max);
     }
 
+    // Atomically encodes and sends trailing HEADERS with END_STREAM and retires
+    // the sending side of `st`.
+    pub(crate) fn write_trailers(
+        &self,
+        st: &Arc<Stream>,
+        fields: &[HeaderField],
+    ) -> io::Result<()> {
+        let mut enc = self.hmu.lock().unwrap();
+        let mut state = self.mu.lock().unwrap();
+        let mut sg = st.mu.lock().unwrap();
+        if let Some(e) = stream_error(&state, &sg) {
+            return Err(e);
+        }
+        let max = state.peer_max_frame;
+        encode_and_send_headers(&mut enc, self, st.id, fields, true, max);
+        self.sent_end_locked(&mut state, st, &mut sg);
+        Ok(())
+    }
+
     // (Under mu + st.mu.) END_STREAM sent on st (with HEADERS).
     pub(crate) fn sent_end_locked(
         &self,
@@ -749,7 +780,8 @@ impl Core {
     }
 
     // (Under mu + st.mu.) END_STREAM received on st (with trailers or HEADERS);
-    // returns whether received data matched Content-Length and collects wakers.
+    // checks Content-Length *before* marking recv_end or retiring the stream so
+    // a mismatch still resets st and surfaces an error to BodyReader.
     pub(crate) fn recv_end_locked(
         &self,
         state: &mut ConnState,
@@ -757,8 +789,11 @@ impl Core {
         sg: &mut StreamState,
         wakers: &mut Vec<Waker>,
     ) -> bool {
-        sg.recv_end = true;
         let ok = sg.want_len.map_or(true, |n| n == sg.got_len);
+        if !ok {
+            return false;
+        }
+        sg.recv_end = true;
         self.retire_locked(state, st, sg);
         if let Some(w) = sg.read_waker.take() {
             wakers.push(w);
@@ -766,7 +801,7 @@ impl Core {
         if let Some(w) = sg.head_waker.take() {
             wakers.push(w);
         }
-        ok
+        true
     }
 
     // (Under mu + st.mu.) Resets st with code: RST_STREAM sent unless it came
@@ -1445,6 +1480,9 @@ fn encode_and_send_headers(
 // (Under mu + st.mu.) Why st can be used no more: the connection gone, or the
 // stream reset.
 pub(crate) fn stream_error(state: &ConnState, sg: &StreamState) -> Option<io::Error> {
+    if let Some((kind, msg)) = &sg.send_err {
+        return Some(io::Error::new(*kind, msg.clone()));
+    }
     if let Some(d) = &state.dead {
         return Some(io::Error::new(
             io::ErrorKind::ConnectionAborted,
@@ -1663,7 +1701,7 @@ impl std::ops::Drop for BodyReader {
             let mut state = self.c.mu.lock().unwrap();
             let mut sg = self.st.mu.lock().unwrap();
             sg.read_waker = None;
-            if self.cancel_on_drop && !sg.recv_end && sg.reset.is_none() {
+            if self.cancel_on_drop && (!sg.recv_end || !sg.sent_end) && sg.reset.is_none() {
                 self.c
                     .reset_locked(&mut state, &self.st, &mut sg, CANCEL, true, &mut wakers);
             } else if sg.recv_end && sg.buf.len() > sg.pos {

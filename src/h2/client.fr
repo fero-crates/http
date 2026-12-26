@@ -3,7 +3,7 @@
 
 use std::{
     future::{Future, poll_fn},
-    io::{self, AsyncReadExt, AsyncWriteExt},
+    io::{self, AsyncRead, AsyncWriteExt},
     pin::Pin,
     sync::Arc,
     task::{Poll, Waker},
@@ -16,7 +16,7 @@ use crate::{
     Body, HeaderMap, Method, Request, Response, StatusCode, Version,
     h2::{self, BodyReader, Core, H2Error, PrefixReader, Settings, Stream},
     hpack::HeaderField,
-    wire::{self, NetStream},
+    wire::NetStream,
 };
 
 // A response's receive windows: a stream's (Go's transport: 4 MiB) and
@@ -89,10 +89,34 @@ fn on_headers(c: &Arc<Core>, id: u32, fields: Vec<HeaderField>, end: bool) -> Re
             ));
         };
         let mut sg = st.mu.lock().unwrap();
-        if sg.head.is_some() {
-            // Trailers (dropped): they end the stream.
+        if sg.recv_end {
+            return Err(H2Error::Stream(id, h2::STREAM_CLOSED));
+        }
+        if sg.head_received {
+            // Trailers: validate RFC 9113 §8.2.2 fields and Content-Length before storing.
             if !end {
                 return Err(H2Error::Stream(id, h2::PROTOCOL_ERROR));
+            }
+            for f in fields.iter() {
+                if !h2::valid_field(f)
+                    || f.is_pseudo()
+                    || f.name.as_str() == "te"
+                    || h2::connection_specific(f.name.as_str())
+                {
+                    return Err(H2Error::Stream(id, h2::PROTOCOL_ERROR));
+                }
+            }
+            if !sg.want_len.map_or(true, |n| n == sg.got_len) {
+                return Err(H2Error::Stream(id, h2::PROTOCOL_ERROR));
+            }
+            if !fields.is_empty() {
+                let mut tr = match st.trailers.lock() {
+                    Ok(t) => t,
+                    Err(p) => p.into_inner(),
+                };
+                for f in fields.iter() {
+                    tr.append(f.name.as_str(), f.value.as_str());
+                }
             }
             let ok = c.recv_end_locked(&mut state, &st, &mut sg, &mut wakers);
             if !ok {
@@ -138,6 +162,7 @@ fn on_headers(c: &Arc<Core>, id: u32, fields: Vec<HeaderField>, end: bool) -> Re
                 Ok(())
             } else {
                 sg.head = Some(fields);
+                sg.head_received = true;
                 sg.want_len = want;
                 if end {
                     let ok = c.recv_end_locked(&mut state, &st, &mut sg, &mut wakers);
@@ -227,23 +252,58 @@ impl ClientConn {
         };
         if !no_body {
             let has_bytes = req.body.as_bytes().is_some();
-            let send_res = if has_bytes {
+            if has_bytes {
                 let b = req.body.as_bytes().unwrap();
-                self.c.write_data(&st, b, true, deadline).await
-            } else {
-                send_body(&self.c, &st, &mut req.body, deadline).await
-            };
-            if let Err(e) = send_res {
-                // (Refused: the server never processed it.)
-                if refused(&self.c, &st) {
-                    return Err(TripError::Refused(e.to_string()));
+                let send_res = self.c.write_data(&st, b, true, deadline).await;
+                if let Err(e) = send_res {
+                    // (Refused: the server never processed it.)
+                    if refused(&self.c, &st) {
+                        return Err(TripError::Refused(e.to_string()));
+                    }
+                    self.c.reset(&st, h2::CANCEL);
+                    return Err(TripError::Io(e));
                 }
-                self.c.reset(&st, h2::CANCEL);
-                return Err(TripError::Io(e));
+            } else {
+                // Streaming request body: pump concurrently so full-duplex
+                // HTTP/2 protocols (such as bidirectional gRPC) can read
+                // response headers and data before the request body ends.
+                let mut body = std::mem::replace(&mut req.body, Body::empty());
+                let c_tx = self.c.clone();
+                let st_tx = st.clone();
+                std::task::spawn(async move {
+                    if let Err(e) = send_body(&c_tx, &st_tx, &mut body, deadline).await {
+                        if !refused(&c_tx, &st_tx) {
+                            let mut wakers: Vec<Waker> = Vec::new();
+                            {
+                                let mut state = c_tx.mu.lock().unwrap();
+                                let mut sg = st_tx.mu.lock().unwrap();
+                                if sg.send_err.is_none() {
+                                    sg.send_err = Some((e.kind(), e.to_string()));
+                                }
+                                c_tx.reset_locked(
+                                    &mut state,
+                                    &st_tx,
+                                    &mut sg,
+                                    h2::CANCEL,
+                                    true,
+                                    &mut wakers,
+                                );
+                            }
+                            h2::wake_all(wakers);
+                        }
+                    }
+                });
             }
         }
+        // Reset stream on cancellation or error while awaiting response head.
+        let mut head_guard = StreamHeadGuard {
+            c: self.c.clone(),
+            st: st.clone(),
+            active: true,
+        };
         // Wait for the response head.
         let (head, want, ended) = wait_head(&self.c, &st, deadline).await?;
+        head_guard.active = false;
         let mut code = 200u16;
         let mut headers = HeaderMap::new();
         for f in head.iter() {
@@ -256,6 +316,7 @@ impl ClientConn {
         let mut resp = Response::new(StatusCode(code));
         resp.version = Version::HTTP_2;
         resp.headers = headers;
+        resp.trailers = st.trailers.clone();
         let empty =
             req.method == Method::HEAD || code == 204 || code == 304 || (ended && want == Some(0));
         resp.body = if empty {
@@ -286,21 +347,28 @@ async fn wait_head(
             if let Some(head) = sg.head.take() {
                 Some(Ok((head, sg.want_len, sg.recv_end)))
             } else if sg.reset.is_some() || state.dead.is_some() {
-                let r = sg.reset;
-                let why = state.dead.as_ref().map_or_else(String::new, |d| d.clone());
-                if r == Some(h2::REFUSED_STREAM) {
-                    Some(Err(TripError::Refused("stream refused".to_string())))
+                if let Some((kind, msg)) = sg.send_err.clone() {
+                    Some(Err(TripError::Io(io::Error::new(kind, msg))))
                 } else {
-                    let msg = r.map_or_else(
-                        || format!("http2: {}", why),
-                        |code| {
-                            format!("http2: stream reset by the server ({})", h2::code_name(code))
-                        },
-                    );
-                    Some(Err(TripError::Io(io::Error::new(
-                        io::ErrorKind::ConnectionReset,
-                        msg,
-                    ))))
+                    let r = sg.reset;
+                    let why = state.dead.as_ref().map_or_else(String::new, |d| d.clone());
+                    if r == Some(h2::REFUSED_STREAM) {
+                        Some(Err(TripError::Refused("stream refused".to_string())))
+                    } else {
+                        let msg = r.map_or_else(
+                            || format!("http2: {}", why),
+                            |code| {
+                                format!(
+                                    "http2: stream reset by the server ({})",
+                                    h2::code_name(code)
+                                )
+                            },
+                        );
+                        Some(Err(TripError::Io(io::Error::new(
+                            io::ErrorKind::ConnectionReset,
+                            msg,
+                        ))))
+                    }
                 }
             } else if sleep.as_ref().is_some_and(|s| s.is_elapsed()) {
                 c.reset_locked(&mut state, st, &mut sg, h2::CANCEL, true, &mut wakers);
@@ -364,6 +432,57 @@ fn authority_of(url: &Url) -> String {
     }
 }
 
+struct StreamHeadGuard {
+    c: Arc<Core>,
+    st: Arc<Stream>,
+    active: bool,
+}
+
+impl std::ops::Drop for StreamHeadGuard {
+    fn drop(&mut self) {
+        if self.active {
+            self.c.reset(&self.st, h2::CANCEL);
+        }
+    }
+}
+
+async fn read_body_or_reset(
+    c: &Arc<Core>,
+    st: &Arc<Stream>,
+    body: &mut Body,
+    buf: &mut [u8],
+    deadline: Option<Instant>,
+) -> io::Result<usize> {
+    let mut sleep = deadline.map(sleep_until);
+    poll_fn(|cx: &mut std::task::Context| {
+        {
+            let state = c.mu.lock().unwrap();
+            let mut sg = st.mu.lock().unwrap();
+            if sg.reset.is_some() || state.dead.is_some() {
+                return Poll::Ready(Err(io::Error::new(
+                    io::ErrorKind::ConnectionReset,
+                    "http2: stream closed while sending body",
+                )));
+            }
+            sg.send_waker = Some(cx.waker().clone());
+        }
+        let mut rb = io::ReadBuf::new(buf);
+        match Pin::new(&mut *body).poll_read(cx, &mut rb) {
+            Poll::Ready(Ok(())) => Poll::Ready(Ok(rb.filled().len())),
+            Poll::Ready(Err(e)) => Poll::Ready(Err(e)),
+            Poll::Pending => {
+                if let Some(s) = &mut sleep {
+                    if let Poll::Ready(()) = Pin::new(s).poll(cx) {
+                        return Poll::Ready(Err(h2::timed_out()));
+                    }
+                }
+                Poll::Pending
+            }
+        }
+    })
+    .await
+}
+
 async fn send_body(
     c: &Arc<Core>,
     st: &Arc<Stream>,
@@ -372,7 +491,7 @@ async fn send_body(
 ) -> io::Result<()> {
     let mut buf = std::vec::from_elem(0u8, 16384);
     loop {
-        let n = wire::with_deadline(deadline, body.read(buf.as_mut_slice())).await?;
+        let n = read_body_or_reset(c, st, body, buf.as_mut_slice(), deadline).await?;
         if n == 0 {
             return c.end_stream(st, deadline).await;
         }
