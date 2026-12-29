@@ -7,7 +7,7 @@
 
 use std::{
     io::{self, AsyncRead, AsyncReadExt, AsyncWriteExt, ReadBuf},
-    net::TcpStream,
+    net::{TcpListener, TcpStream},
     pin::Pin,
     sync::{
         Arc,
@@ -389,4 +389,38 @@ async fn a_cancelled_upload_ends_its_stream() {
         time::sleep(Duration::from_millis(100)).await;
     }
     panic!("the stream stayed open");
+}
+
+// A stream the server refuses was not processed: the client sends the request
+// again, on the same connection.
+#[test]
+async fn refused_streams_are_sent_again() {
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    let server = task::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut preface = [0u8; 24];
+        s.read_exact(&mut preface).await.unwrap();
+        s.write_all(frame(4, 0, 0, &[]).as_slice()).await.unwrap();
+        for k in 0..3u32 {
+            let (_, _) = next_of(&mut s, 1).await;
+            let id = 2 * k + 1;
+            let answer = if k < 2 {
+                frame(3, 0, id, &7u32.to_be_bytes())
+            } else {
+                // `:status: 204` of the static table.
+                frame(1, 5, id, &[0x89])
+            };
+            s.write_all(answer.as_slice()).await.unwrap();
+        }
+        s
+    });
+    let c = Client::builder().http2_prior_knowledge().build().unwrap();
+    let r = c
+        .get(format!("http://127.0.0.1:{}/", port))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), StatusCode::NO_CONTENT);
+    drop(server.await.unwrap());
 }

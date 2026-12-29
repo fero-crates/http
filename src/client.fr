@@ -770,18 +770,50 @@ impl Client {
         defaults: &HeaderMap,
         deadline: Option<Instant>,
     ) -> Result<Response, Error> {
+        // An HTTP/2 stream the server refused was not processed (RFC 9113
+        // 8.7): it is sent again, at once and then a little later each time
+        // (as Go).
+        let mut wait = Duration::ZERO;
+        for _ in 0..MAX_RETRIES {
+            match self.try_send(req, defaults, deadline).await {
+                Ok(r) => return Ok(r),
+                Err(Some(e)) => return Err(e),
+                Err(None) => {}
+            }
+            if req.body.as_bytes().is_none() || deadline.is_some_and(|d| Instant::now() + wait >= d)
+            {
+                break;
+            }
+            if wait > Duration::ZERO {
+                sleep(wait).await;
+            }
+            wait = (wait * 2).max(FIRST_WAIT);
+        }
+        Err(Error::new(ErrorKind::Connect, "http2: stream refused").with_url(req.url.clone()))
+    }
+
+    // One try of send_once. None: the server refused the stream.
+    #[cfg(not(target_os = "js"))]
+    async fn try_send(
+        &self,
+        req: &mut Request,
+        defaults: &HeaderMap,
+        deadline: Option<Instant>,
+    ) -> Result<Response, Option<Error>> {
         let url = req.url.clone();
         let https = url.scheme() == "https";
         if url.scheme() != "http" && !https {
-            return Err(Error::new(
-                ErrorKind::Builder,
-                format!("unsupported URL scheme {}", url.scheme()),
-            )
-            .with_url(url));
+            return Err(Some(
+                Error::new(
+                    ErrorKind::Builder,
+                    format!("unsupported URL scheme {}", url.scheme()),
+                )
+                .with_url(url),
+            ));
         }
         let host = match url.host_str() {
             Some(h) => h.to_string(),
-            None => return Err(Error::new(ErrorKind::Builder, "URL without a host")),
+            None => return Err(Some(Error::new(ErrorKind::Builder, "URL without a host"))),
         };
         let port = url
             .port_or_known_default()
@@ -789,20 +821,13 @@ impl Client {
         // Pooled by scheme too: http and https to the same port differ.
         let key = format!("{}://{}:{}", url.scheme(), host, port);
         let h2_ok = (https && !self.inner.http1_only) || (!https && self.inner.h2_prior);
-        let resendable = req.body.as_bytes().is_some();
 
         // Reuse an existing HTTP/2 connection to this origin if available.
         if h2_ok {
             if let Some(cc) = self.find_h2(key.as_str()) {
                 match self.h2_trip(&cc, req, defaults, &url, deadline).await {
                     Ok(r) => return Ok(r),
-                    Err(Some(e)) => return Err(e),
-                    Err(None) => {
-                        if !resendable {
-                            return Err(Error::new(ErrorKind::Connect, "http2: stream refused")
-                                .with_url(url));
-                        }
-                    }
+                    Err(e) => return Err(e),
                 }
             }
         }
@@ -823,7 +848,10 @@ impl Client {
                 match self.take_idle(key.as_str()).await {
                     Some(c) => (c, true),
                     None => {
-                        let net = self.connect(key.as_str(), &url, port, deadline).await?;
+                        let net = self
+                            .connect(key.as_str(), &url, port, deadline)
+                            .await
+                            .map_err(Some)?;
                         let is_h2 = h2_ok && net.alpn_protocol().is_some_and(|p| p == b"h2");
                         if is_h2 {
                             return self
@@ -834,7 +862,10 @@ impl Client {
                     }
                 }
             } else {
-                let net = self.connect(key.as_str(), &url, port, deadline).await?;
+                let net = self
+                    .connect(key.as_str(), &url, port, deadline)
+                    .await
+                    .map_err(Some)?;
                 return self
                     .start_and_trip_h2(net, key.as_str(), req, defaults, &url, deadline)
                     .await;
@@ -849,7 +880,7 @@ impl Client {
                     attempt += 1;
                     if !reused || attempt > 1 || !replayable(req) || e.kind() == ErrorKind::Timeout
                     {
-                        return Err(e);
+                        return Err(Some(e));
                     }
                 }
             }
@@ -865,7 +896,7 @@ impl Client {
         defaults: &HeaderMap,
         url: &Url,
         deadline: Option<Instant>,
-    ) -> Result<Response, Error> {
+    ) -> Result<Response, Option<Error>> {
         let cc = match wire::with_deadline(deadline, h2c::start(net, key, self.inner.max_headers))
             .await
         {
@@ -878,17 +909,11 @@ impl Client {
                 } else {
                     Error::from(e).with_url(url.clone())
                 };
-                return Err(x);
+                return Err(Some(x));
             }
         };
         self.add_h2(cc.clone());
-        match self.h2_trip(&cc, req, defaults, url, deadline).await {
-            Ok(r) => Ok(r),
-            Err(Some(e)) => Err(e),
-            Err(None) => {
-                Err(Error::new(ErrorKind::Connect, "http2: stream refused").with_url(url.clone()))
-            }
-        }
+        self.h2_trip(&cc, req, defaults, url, deadline).await
     }
 
     // Finds a usable HTTP/2 connection to `key`, pruning dead ones.
@@ -1456,6 +1481,13 @@ async fn write_request(
 // Whether `req` may be sent again after failing on a reused connection:
 // only for idempotent methods (or with an idempotency key) and a replayable
 // in-memory body.
+// How often a request is sent again whose stream the server refused, and how
+// long before the second time; the wait doubles.
+#[cfg(not(target_os = "js"))]
+const MAX_RETRIES: usize = 6;
+#[cfg(not(target_os = "js"))]
+const FIRST_WAIT: Duration = Duration::from_millis(50);
+
 #[cfg(not(target_os = "js"))]
 fn replayable(req: &Request) -> bool {
     let m = req.method.as_str();
