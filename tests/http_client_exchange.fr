@@ -132,6 +132,10 @@ async fn an_answer_before_the_connection_closes_is_not_lost() {
         let mut buf = [0u8; 65536];
         for _ in 0..8 {
             let _ = s.read(&mut buf).await;
+            // (Windows drops an answer not read before the reset that follows.)
+            if cfg!(windows) {
+                time::sleep(Duration::from_millis(50)).await;
+            }
         }
     })
     .await;

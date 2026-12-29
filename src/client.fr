@@ -1240,6 +1240,11 @@ impl Client {
             ));
             let mut wait: Option<Sleep> = None;
             poll_fn(|cx: &mut Context| {
+                // (The answer first: Windows drops what has come once the
+                // server resets the connection, which a write may find.)
+                if let Poll::Ready(x) = read.as_mut().poll(cx) {
+                    return Poll::Ready(x);
+                }
                 if let Some(f) = &mut send {
                     if let Poll::Ready(x) = f.as_mut().poll(cx) {
                         send = None;
@@ -1254,9 +1259,6 @@ impl Client {
                         }
                         sent = Some(x);
                     }
-                }
-                if let Poll::Ready(x) = read.as_mut().poll(cx) {
-                    return Poll::Ready(x);
                 }
                 match &mut wait {
                     Some(t) => Pin::new(t).poll(cx).map(|_| Ok(None)),
