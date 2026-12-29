@@ -101,6 +101,12 @@ const MIN_FRAME: usize = 16384;
 // GOAWAY ENHANCE_YOUR_CALM (as Go's maxQueuedControlFrames).
 const MAX_QUEUED: usize = 10000;
 
+// DATA bytes queued for the writer past which the streams wait: their windows
+// say what the peer takes, not what the socket does. (Each frame counts
+// FRAME_COST more, so small ones stay below MAX_QUEUED.)
+const MAX_QUEUED_DATA: usize = 1 << 20;
+const FRAME_COST: usize = 256;
+
 // Maximum consecutive CONTINUATION frames for a single header block
 // (protects against CONTINUATION floods).
 const MAX_CONTINUATIONS: usize = 1000;
@@ -483,7 +489,10 @@ pub(crate) struct ConnState {
     // (Server) handlers running: a stream the peer reset leaves the table
     // while its handler goes on, so new streams are limited by this too.
     pub(crate) handlers: u32,
-    // Tasks waiting for connection-level send window to become positive.
+    // DATA queued and not yet written.
+    pub(crate) queued_data: usize,
+    // Tasks waiting for connection-level send window to become positive, or
+    // for the queued DATA to be written.
     pub(crate) conn_send_waiters: Vec<Waker>,
 }
 
@@ -519,13 +528,16 @@ pub(crate) struct Settings {
     pub(crate) max_header_bytes: usize,
 }
 
+// Bytes for the writer, and what they count in `ConnState::queued_data`.
+type Queued = (Vec<u8>, usize);
+
 /// Shared connection state (one `Arc<Core>` per HTTP/2 connection).
 pub(crate) struct Core {
     pub(crate) mu: Mutex<ConnState>,
     // HPACK encoder lock (acquired before `mu` whenever both are needed).
     hmu: Mutex<Encoder>,
     // Leaf lock for queuing outgoing bytes to the writer task.
-    tx: Mutex<Option<UnboundedSender<Vec<u8>>>>,
+    tx: Mutex<Option<UnboundedSender<Queued>>>,
     queued: AtomicUsize,
     // Set when the connection is closing/dead; wakes reader & idle task.
     closed: AtomicBool,
@@ -577,7 +589,7 @@ impl Core {
         s: &Settings,
         queue_initial: bool,
     ) -> (Arc<Core>, JoinHandle<()>) {
-        let (tx, rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let (tx, rx) = mpsc::unbounded_channel::<Queued>();
         let c = Arc::new(Core {
             mu: Mutex::new(ConnState {
                 streams: HashMap::new(),
@@ -594,6 +606,7 @@ impl Core {
                 last_id: 0,
                 idle_since: Instant::now(),
                 handlers: 0,
+                queued_data: 0,
                 conn_send_waiters: Vec::new(),
             }),
             hmu: Mutex::new(Encoder::new()),
@@ -623,12 +636,16 @@ impl Core {
 
     // Queues bytes for the writer (leaf lock, never blocks).
     pub(crate) fn send(&self, b: Vec<u8>) {
+        self.queue(b, 0);
+    }
+
+    fn queue(&self, b: Vec<u8>, data: usize) {
         let tx = lock(&self.tx);
         if let Some(sender) = &*tx {
             // Increment before send so writer_task cannot fetch_sub before we
             // fetch_add and underflow the unsigned counter to usize::MAX.
             self.queued.fetch_add(1, Ordering::AcqRel);
-            if sender.send(b).is_err() {
+            if sender.send((b, data)).is_err() {
                 self.queued.fetch_sub(1, Ordering::AcqRel);
             }
         }
@@ -878,9 +895,9 @@ impl Core {
         wake_all(wakers);
     }
 
-    // Sends data on st within its window and the connection's, asynchronously
-    // waiting for window room; END_STREAM with the last frame (an empty DATA
-    // if data is empty and end is true).
+    // Sends data on st within its window and the connection's, waiting for
+    // room in them and in the queue; END_STREAM with the last frame (an empty
+    // DATA if data is empty and end is true).
     pub(crate) async fn write_data(
         &self,
         st: &Arc<Stream>,
@@ -894,91 +911,90 @@ impl Core {
         let mut at = 0usize;
         let mut sleep = deadline.map(sleep_until);
         loop {
-            let n = poll_fn(|cx: &mut Context| {
-                let mut wakers: Vec<Waker> = Vec::new();
-                let mut should_poll_sleep = false;
-                let res: Option<io::Result<usize>> = {
-                    let mut state = lock(&self.mu);
-                    let mut sg = lock(&st.mu);
-                    if let Some(e) = stream_error(&state, &sg) {
-                        Some(Err(e))
-                    } else if at == data.len() {
-                        // Empty DATA with END_STREAM.
-                        self.send(frame(DATA, END_STREAM, st.id, &[]));
-                        sg.sent_end = true;
-                        self.retire_locked(&mut state, st, &mut sg);
-                        Some(Ok(0))
-                    } else {
-                        let w = if sg.send_window < state.send_window {
-                            sg.send_window
-                        } else {
-                            state.send_window
-                        };
-                        if w > 0 {
-                            let n = std::cmp::min(
-                                std::cmp::min(data.len() - at, w as usize),
-                                state.peer_max_frame,
-                            );
-                            sg.send_window -= n as i64;
-                            state.send_window -= n as i64;
-                            let last = end && at + n == data.len();
-                            self.send(frame(
-                                DATA,
-                                if last { END_STREAM } else { 0 },
-                                st.id,
-                                &data[at..at + n],
-                            ));
-                            if last {
-                                sg.sent_end = true;
-                                self.retire_locked(&mut state, st, &mut sg);
-                            }
-                            Some(Ok(n))
-                        } else if sleep.as_ref().is_some_and(|s| s.is_elapsed()) {
-                            self.reset_locked(&mut state, st, &mut sg, CANCEL, true, &mut wakers);
-                            Some(Err(timed_out()))
-                        } else {
-                            // Register waker for stream reset/window and (if
-                            // needed) conn window.
-                            sg.send_waker = Some(cx.waker().clone());
-                            if state.send_window <= 0
-                                && !state
-                                    .conn_send_waiters
-                                    .iter()
-                                    .any(|x| x.will_wake(cx.waker()))
-                            {
-                                state.conn_send_waiters.push(cx.waker().clone());
-                            }
-                            should_poll_sleep = sleep.is_some();
-                            None
-                        }
-                    }
-                };
-                wake_all(wakers);
-                if let Some(r) = res {
-                    return Poll::Ready(r);
-                }
-                if should_poll_sleep {
-                    if let Some(s) = &mut sleep {
-                        if let Poll::Ready(()) = Pin::new(s).poll(cx) {
-                            let mut w2: Vec<Waker> = Vec::new();
-                            {
-                                let mut state = lock(&self.mu);
-                                let mut sg = lock(&st.mu);
-                                self.reset_locked(&mut state, st, &mut sg, CANCEL, true, &mut w2);
-                            }
-                            wake_all(w2);
-                            return Poll::Ready(Err(timed_out()));
-                        }
-                    }
-                }
-                Poll::Pending
-            })
-            .await?;
-            at += n;
+            at += self.write_some(st, &data[at..], end, &mut sleep).await?;
             if at == data.len() {
                 return Ok(());
             }
         }
+    }
+
+    // One DATA frame of write_data: how much of data it took. (Cancel-safe:
+    // nothing is sent unless it returns.)
+    pub(crate) async fn write_some(
+        &self,
+        st: &Arc<Stream>,
+        data: &[u8],
+        end: bool,
+        sleep: &mut Option<Sleep>,
+    ) -> io::Result<usize> {
+        poll_fn(|cx: &mut Context| {
+            let mut wakers: Vec<Waker> = Vec::new();
+            let res: Option<io::Result<usize>> = {
+                let mut state = lock(&self.mu);
+                let mut sg = lock(&st.mu);
+                let window = std::cmp::min(sg.send_window, state.send_window);
+                if let Some(e) = stream_error(&state, &sg) {
+                    Some(Err(e))
+                } else if data.is_empty() {
+                    // Empty DATA with END_STREAM.
+                    self.send(frame(DATA, END_STREAM, st.id, &[]));
+                    self.sent_end_locked(&mut state, st, &mut sg);
+                    Some(Ok(0))
+                } else if window > 0 && state.queued_data < MAX_QUEUED_DATA {
+                    let n = std::cmp::min(
+                        std::cmp::min(data.len(), window as usize),
+                        std::cmp::min(state.peer_max_frame, MAX_QUEUED_DATA),
+                    );
+                    sg.send_window -= n as i64;
+                    state.send_window -= n as i64;
+                    let cost = n + FRAME_COST;
+                    state.queued_data += cost;
+                    let last = end && n == data.len();
+                    self.queue(
+                        frame(DATA, if last { END_STREAM } else { 0 }, st.id, &data[..n]),
+                        cost,
+                    );
+                    if last {
+                        self.sent_end_locked(&mut state, st, &mut sg);
+                    }
+                    Some(Ok(n))
+                } else if sleep.as_ref().is_some_and(|s| s.is_elapsed()) {
+                    self.reset_locked(&mut state, st, &mut sg, CANCEL, true, &mut wakers);
+                    Some(Err(timed_out()))
+                } else {
+                    // Register waker for stream reset/window and (if needed)
+                    // the connection's window and queue.
+                    sg.send_waker = Some(cx.waker().clone());
+                    if (state.send_window <= 0 || state.queued_data >= MAX_QUEUED_DATA)
+                        && !state
+                            .conn_send_waiters
+                            .iter()
+                            .any(|x| x.will_wake(cx.waker()))
+                    {
+                        state.conn_send_waiters.push(cx.waker().clone());
+                    }
+                    None
+                }
+            };
+            wake_all(wakers);
+            if let Some(r) = res {
+                return Poll::Ready(r);
+            }
+            if let Some(s) = &mut *sleep {
+                if let Poll::Ready(()) = Pin::new(s).poll(cx) {
+                    let mut w2: Vec<Waker> = Vec::new();
+                    {
+                        let mut state = lock(&self.mu);
+                        let mut sg = lock(&st.mu);
+                        self.reset_locked(&mut state, st, &mut sg, CANCEL, true, &mut w2);
+                    }
+                    wake_all(w2);
+                    return Poll::Ready(Err(timed_out()));
+                }
+            }
+            Poll::Pending
+        })
+        .await
     }
 
     // Ends st's sending side: an empty DATA with END_STREAM.
@@ -1003,6 +1019,7 @@ impl Core {
     ) -> String {
         let mut dec = Decoder::new(4096);
         dec.set_max_string_length(self.max_header_bytes);
+        dec.set_max_header_list_size(self.max_header_bytes);
         let mut first = true;
         loop {
             let res = match read_frame(r, self.my_max_frame, self).await {
@@ -1549,13 +1566,9 @@ async fn finish_writer(handle: JoinHandle<()>) {
 // Dedicated async writer task: writes queued frames in order, coalescing
 // consecutive chunks up to 64 KiB, flushes (essential for TLS records), and
 // shuts down the write half once the channel closes.
-async fn writer_task(
-    c: Arc<Core>,
-    mut rx: UnboundedReceiver<Vec<u8>>,
-    mut w: WriteHalf<NetStream>,
-) {
+async fn writer_task(c: Arc<Core>, mut rx: UnboundedReceiver<Queued>, mut w: WriteHalf<NetStream>) {
     loop {
-        let mut b = match rx.recv().await {
+        let (mut b, mut data) = match rx.recv().await {
             Some(b) => {
                 c.queued.fetch_sub(1, Ordering::Relaxed);
                 b
@@ -1564,31 +1577,33 @@ async fn writer_task(
         };
         while b.len() < 65536 {
             match rx.try_recv() {
-                Ok(more) => {
+                Ok((more, n)) => {
                     c.queued.fetch_sub(1, Ordering::Relaxed);
                     b.extend_from_slice(more.as_slice());
+                    data += n;
                 }
                 Err(_) => break,
             }
         }
-        if let Err(e) = w.write_all(b.as_slice()).await {
-            let mut wakers: Vec<Waker> = Vec::new();
-            {
-                let mut state = lock(&c.mu);
-                c.fail_locked(&mut state, e.to_string().as_str(), &mut wakers);
-            }
-            c.close_writer();
-            wake_all(wakers);
-            break;
+        let mut res = w.write_all(b.as_slice()).await;
+        if res.is_ok() {
+            res = w.flush().await;
         }
-        if let Err(e) = w.flush().await {
-            let mut wakers: Vec<Waker> = Vec::new();
-            {
-                let mut state = lock(&c.mu);
+        let mut wakers: Vec<Waker> = Vec::new();
+        {
+            let mut state = lock(&c.mu);
+            state.queued_data -= data;
+            if let Err(e) = &res {
                 c.fail_locked(&mut state, e.to_string().as_str(), &mut wakers);
+            } else if data > 0 && state.queued_data <= MAX_QUEUED_DATA / 2 {
+                wakers.append(&mut state.conn_send_waiters);
             }
+        }
+        if res.is_err() {
             c.close_writer();
-            wake_all(wakers);
+        }
+        wake_all(wakers);
+        if res.is_err() {
             break;
         }
     }
@@ -1644,6 +1659,11 @@ impl AsyncRead for BodyReader {
                 if sg.pos == sg.buf.len() {
                     sg.buf.clear();
                     sg.pos = 0;
+                } else if sg.pos >= 65536 && sg.pos >= sg.buf.len() / 2 {
+                    // (A reader slower than the network never empties it.)
+                    let read = sg.pos;
+                    sg.buf.drain(..read);
+                    sg.pos = 0;
                 }
                 if !sg.recv_end && sg.reset.is_none() {
                     sg.recv_unacked += n as i64;
@@ -1666,8 +1686,11 @@ impl AsyncRead for BodyReader {
             } else if let Some(e) = stream_error(&state, &sg) {
                 Some(Err(e))
             } else if this.sleep.as_ref().is_some_and(|s| s.is_elapsed()) {
-                this.c
-                    .reset_locked(&mut state, &this.st, &mut sg, CANCEL, true, &mut wakers);
+                // (On a server the response may still go.)
+                if this.cancel_on_drop {
+                    this.c
+                        .reset_locked(&mut state, &this.st, &mut sg, CANCEL, true, &mut wakers);
+                }
                 Some(Err(timed_out()))
             } else {
                 sg.read_waker = Some(cx.waker().clone());
@@ -1683,7 +1706,7 @@ impl AsyncRead for BodyReader {
             if let Some(s) = &mut this.sleep {
                 if let Poll::Ready(()) = Pin::new(s).poll(cx) {
                     let mut w2: Vec<Waker> = Vec::new();
-                    {
+                    if this.cancel_on_drop {
                         let mut state = lock(&this.c.mu);
                         let mut sg = lock(&this.st.mu);
                         this.c

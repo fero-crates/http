@@ -9,13 +9,13 @@
 use std::{
     future::Future,
     io::{self, AsyncRead, AsyncReadExt, ReadBuf},
-    js::{self, Value, convert::PromiseFuture},
+    js::{self, FromJs, Promise, Value},
     marker::Unpin,
     ops::Drop,
     option::Option::{self, None, Some},
     pin::Pin,
     result::Result::{self, Err, Ok},
-    string::{String, ToString},
+    string::ToString,
     task::{Context, Poll},
     time::{Duration, Instant},
     vec::Vec,
@@ -38,38 +38,48 @@ fn forbidden(name: &str) -> bool {
         || n == "upgrade"
 }
 
-// A JS error's message (name: message).
-fn message(e: &Value) -> String {
-    if e.type_of() == js::Type::Object {
-        let n = e.get("name");
-        let m = e.get("message");
-        if m.type_of() == js::Type::String {
-            return format!("{}: {}", n.string(), m.string());
-        }
-    }
-    e.string()
+fn promise(p: Value) -> Promise<Value> {
+    Promise::from_js(p).unwrap()
 }
 
-/// The response's body: its stream's chunks, read asynchronously as asked.
-struct FetchBody {
-    reader: Option<Value>,
-    pending: Option<PromiseFuture>,
+// A fetch that is under way: dropped before its end (the request's future or
+// the response's body), it is aborted, or the browser would go on loading.
+struct Running {
+    controller: Value,
     timer: Value,
-    buf: Vec<u8>,
-    pos: usize,
     done: bool,
 }
 
-impl Unpin for FetchBody {}
-
-impl Drop for FetchBody {
-    fn drop(&mut self) {
+impl Running {
+    fn finish(&mut self) {
+        self.done = true;
         if !self.timer.is_undefined() {
             js::global().call("clearTimeout", &[self.timer.clone()]);
             self.timer = Value::undefined();
         }
     }
 }
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        if !self.done {
+            self.finish();
+            self.controller.call("abort", &[]);
+        }
+    }
+}
+
+/// The response's body: its stream's chunks, read asynchronously as asked.
+struct FetchBody {
+    reader: Option<Value>,
+    pending: Option<Promise<Value>>,
+    running: Running,
+    buf: Vec<u8>,
+    pos: usize,
+    done: bool,
+}
+
+impl Unpin for FetchBody {}
 
 impl AsyncRead for FetchBody {
     fn poll_read(
@@ -99,7 +109,7 @@ impl AsyncRead for FetchBody {
                     }
                 };
                 let p = r.call("read", &[]);
-                this.pending = Some(PromiseFuture::new(&p));
+                this.pending = Some(promise(p));
             }
             let fut = this.pending.as_mut().unwrap();
             match Pin::new(fut).poll(cx) {
@@ -112,16 +122,13 @@ impl AsyncRead for FetchBody {
                             this.done = true;
                             return Poll::Ready(Err(io::Error::new(
                                 io::ErrorKind::Other,
-                                message(&e),
+                                e.message(),
                             )));
                         }
                     };
                     if chunk.get("done").truthy() {
                         this.done = true;
-                        if !this.timer.is_undefined() {
-                            js::global().call("clearTimeout", &[this.timer.clone()]);
-                            this.timer = Value::undefined();
-                        }
+                        this.running.finish();
                         return Poll::Ready(Ok(()));
                     }
                     let v = chunk.get("value");
@@ -181,7 +188,13 @@ pub(crate) async fn round_trip(
         js::copy_bytes_to_js(&a, b.as_slice());
         init.set("body", a);
     }
-    let mut timer = Value::undefined();
+    let ac = g.get("AbortController").new(&[]);
+    init.set("signal", ac.get("signal"));
+    let mut running = Running {
+        controller: ac.clone(),
+        timer: Value::undefined(),
+        done: false,
+    };
     if let Some(t) = deadline {
         let now = Instant::now();
         let d = if t > now {
@@ -189,28 +202,29 @@ pub(crate) async fn round_trip(
         } else {
             Duration::ZERO
         };
-        let ac = g.get("AbortController").new(&[]);
-        init.set("signal", ac.get("signal"));
-        let abort = ac.get("abort").call("bind", &[ac.clone()]);
-        timer = g.call("setTimeout", &[abort, Value::from(d.as_millis() as f64)]);
+        // (setTimeout takes at most 2^31-1 ms, and fires at once for more:
+        // no timer for deadlines 24 days away.)
+        let ms = d.as_millis();
+        if ms <= 0x7fff_ffff {
+            let abort = ac.get("abort").call("bind", &[ac.clone()]);
+            running.timer = g.call("setTimeout", &[abort, Value::from(ms as f64)]);
+        }
     }
     let url = req.url.clone();
     let p = g.call("fetch", &[Value::from(url.as_str()), init]);
-    let r = PromiseFuture::new(&p).await;
+    let r = promise(p).await;
     let resp = match r {
         Ok(v) => v,
         Err(e) => {
-            if !timer.is_undefined() {
-                g.call("clearTimeout", &[timer]);
-            }
-            let aborted = e.type_of() == js::Type::Object && e.get("name").string() == "AbortError";
+            running.finish();
+            let aborted = e.message().starts_with("AbortError");
             let mut err = Error::new(
                 if aborted {
                     ErrorKind::Timeout
                 } else {
                     ErrorKind::Connect
                 },
-                message(&e),
+                e.message(),
             );
             err.url = Some(url);
             return Err(err);
@@ -224,11 +238,12 @@ pub(crate) async fn round_trip(
         .call("from", &[resp.get("headers").call("entries", &[])]);
     for i in 0..entries.length() {
         let e = entries.index(i);
-        hm.append(e.index(0).string().as_str(), e.index(1).string().as_str());
+        hm.push(e.index(0).string().as_str(), e.index(1).string().as_str());
     }
     out.headers = hm;
     let body = resp.get("body");
     let reader = if body.is_null() || body.is_undefined() {
+        running.finish();
         None
     } else {
         Some(body.call("getReader", &[]))
@@ -241,7 +256,7 @@ pub(crate) async fn round_trip(
         FetchBody {
             reader,
             pending: None,
-            timer,
+            running,
             buf: Vec::new(),
             pos: 0,
             done: false,

@@ -282,17 +282,80 @@ fn parse_header_line<'a>(line: &'a str) -> Result<(&'a str, &'a str), HeadError>
         return Err(refused(StatusCode::BAD_REQUEST, "malformed header line"));
     };
     let name = &line[0..colon];
-    if name.is_empty() || !name.as_bytes().iter().all(|c| is_token(*c)) {
+    if !valid_name(name) {
         return Err(refused(StatusCode::BAD_REQUEST, "invalid header name"));
     }
     let value = line[colon + 1..].trim_matches(|c: char| c == ' ' || c == '\t');
+    if value.as_bytes().iter().any(|c| is_ctl(*c) && *c != b'\t') {
+        return Err(refused(StatusCode::BAD_REQUEST, "invalid header value"));
+    }
     Ok((name, value))
 }
 
-/// Reads header fields up to the empty line (at most `max` bytes).
+pub(crate) fn is_ctl(c: u8) -> bool {
+    c < 32 || c == 127
+}
+
+/// Whether `name` may be a header field's: a token (RFC 9110 5.1).
+pub(crate) fn valid_name(name: &str) -> bool {
+    !name.is_empty() && name.as_bytes().iter().all(|c| is_token(*c))
+}
+
+/// Whether a request's target has no blanks and control characters (a URL
+/// parser would drop some of them: another path than others see).
+pub(crate) fn valid_target(t: &str) -> bool {
+    !t.as_bytes().iter().any(|c| *c == b' ' || is_ctl(*c))
+}
+
+/// Whether `h` is what a Host header may have, `host[:port]` (or nothing):
+/// anything else could reach into the path of the URL made with it.
+pub(crate) fn valid_host(h: &str) -> bool {
+    let (host, port) = if h.starts_with('[') {
+        let Some(end) = h.find(']') else {
+            return false;
+        };
+        let inside = h[1..end]
+            .as_bytes()
+            .iter()
+            .all(|c| c.is_ascii_hexdigit() || *c == b':' || *c == b'.');
+        if !inside {
+            return false;
+        }
+        ("", &h[end + 1..])
+    } else {
+        h.split_at(h.find(':').unwrap_or_else(|| h.len()))
+    };
+    // (RFC 3986's reg-name: unreserved, sub-delims, percent-encoded.)
+    let ok = host
+        .as_bytes()
+        .iter()
+        .all(|c| c.is_ascii_alphanumeric() || b"-._~!$&'()*+,;=%".contains(c));
+    ok && (port.is_empty()
+        || (port.starts_with(':') && port[1..].as_bytes().iter().all(|c| c.is_ascii_digit())))
+}
+
+/// The length a message's head tells: its own Content-Length, else its
+/// body's length.
+pub(crate) fn told_length(h: &HeaderMap, body: Option<u64>) -> Option<u64> {
+    h.get("content-length").map_or(body, parse_length)
+}
+
+/// A Content-Length: digits only (`parse` takes a sign too, and a proxy may
+/// see another length).
+pub(crate) fn parse_length(s: &str) -> Option<u64> {
+    let s = s.trim_matches(|c: char| c == ' ' || c == '\t');
+    if !s.as_bytes().iter().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    s.parse::<u64>().ok()
+}
+
+/// Reads header fields up to the empty line (at most `max` bytes and
+/// `max_fields` fields).
 pub(crate) async fn read_headers<R: AsyncBufRead + Unpin>(
     r: &mut R,
     max: usize,
+    max_fields: usize,
 ) -> Result<HeaderMap, HeadError> {
     let mut h = HeaderMap::new();
     let mut total = 0;
@@ -307,29 +370,15 @@ pub(crate) async fn read_headers<R: AsyncBufRead + Unpin>(
             return Ok(h);
         }
         total += line.len();
-        if total > max {
+        if total > max || h.len() == max_fields {
             return Err(refused(
                 StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE,
                 "header too large",
             ));
         }
         let (name, value) = parse_header_line(line.as_str())?;
-        h.append(name, value);
+        h.push(name, value);
     }
-}
-
-/// Reads a start line and header block up to the empty line, bounded by
-/// `max_head` bytes. Returns `Ok(None)` on clean EOF before any byte.
-pub(crate) async fn read_head<R: AsyncBufRead + Unpin>(
-    r: &mut R,
-    max_head: usize,
-) -> Result<Option<(String, HeaderMap)>, HeadError> {
-    let Some(line) = read_line(r, max_head).await? else {
-        return Ok(None);
-    };
-    let rem = max_head - line.len();
-    let headers = read_headers(r, rem).await?;
-    Ok(Some((line, headers)))
 }
 
 pub(crate) const LEN: u8 = 0;
@@ -339,13 +388,11 @@ pub(crate) const TO_CLOSE: u8 = 2;
 /// The body framing of a message with headers `h`: `(mode, length)`, or
 /// `Err` for invalid framing.
 pub(crate) fn framing(h: &HeaderMap) -> Result<(u8, u64), HeadError> {
-    if let Some(te) = h.get("transfer-encoding") {
-        // The last coding must be chunked (no other codings are applied).
-        let mut last = "";
-        for t in te.split(',') {
-            last = t.trim();
-        }
-        if !last.eq_ignore_ascii_case("chunked") {
+    let te = h.get_all("transfer-encoding");
+    if !te.is_empty() {
+        // Only chunked, once (as Go): no other codings are undone, and a
+        // proxy may read more of them otherwise.
+        if te.len() != 1 || !te[0].eq_ignore_ascii_case("chunked") {
             return Err(refused(
                 StatusCode::NOT_IMPLEMENTED,
                 "unsupported transfer coding",
@@ -358,7 +405,7 @@ pub(crate) fn framing(h: &HeaderMap) -> Result<(u8, u64), HeadError> {
         let mut n: Option<u64> = None;
         for v in all.iter() {
             for part in v.split(',') {
-                let Ok(x) = part.trim().parse::<u64>() else {
+                let Some(x) = parse_length(part) else {
                     return Err(refused(StatusCode::BAD_REQUEST, "invalid Content-Length"));
                 };
                 if let Some(y) = n {
@@ -568,11 +615,10 @@ enum ChunkPhase {
 }
 
 fn parse_chunk_size(line: &str) -> io::Result<u64> {
-    let hex = match line.find(';') {
-        Some(i) => line[0..i].trim(),
-        None => line.trim(),
-    };
-    if hex.is_empty() || hex.len() > 16 {
+    let hex = line.split(';').next().unwrap_or("");
+    let hex = hex.trim_matches(|c: char| c == ' ' || c == '\t');
+    // (Digits only: from_str_radix takes a sign too.)
+    if hex.is_empty() || hex.len() > 16 || !hex.as_bytes().iter().all(|c| c.is_ascii_hexdigit()) {
         return Err(bad("invalid chunk size"));
     }
     match u64::from_str_radix(hex, 16) {
@@ -1126,34 +1172,36 @@ impl<R: AsyncBufRead + Unpin> AsyncRead for Incoming<R> {
 }
 
 /// Writes `body` asynchronously to `w` (in HTTP/1.1 chunks when `chunked` is
-/// `true`, ending with the zero-length final chunk).
+/// `true`, ending with the zero-length final chunk). Not chunked, `want` is
+/// the length its head told: no more is written, and less is an error.
 pub(crate) async fn write_body<W: AsyncWrite + Unpin>(
     w: &mut W,
     body: &mut Body,
     chunked: bool,
+    want: Option<u64>,
 ) -> io::Result<()> {
     if let Some(b) = body.as_bytes() {
-        if b.is_empty() {
-            if chunked {
-                w.write_all(b"0\r\n\r\n").await?;
-            }
-            return Ok(());
-        }
-        if chunked {
-            let hdr = format!("{:x}\r\n", b.len());
-            w.write_all(hdr.as_bytes()).await?;
-            w.write_all(b).await?;
-            w.write_all(b"\r\n0\r\n\r\n").await?;
-        } else {
-            w.write_all(b).await?;
-        }
-        return Ok(());
+        return write_bytes(w, b, chunked, want).await;
     }
+    let mut left = if chunked { None } else { want };
     let mut buf = std::vec::from_elem(0u8, 32768);
     loop {
-        let n = body.read(&mut buf).await?;
-        if n == 0 {
+        let max = match left {
+            Some(n) if n < buf.len() as u64 => n as usize,
+            _ => buf.len(),
+        };
+        if max == 0 {
             break;
+        }
+        let n = body.read(&mut buf[..max]).await?;
+        if n == 0 {
+            if left.is_some() {
+                return Err(short_body());
+            }
+            break;
+        }
+        if let Some(x) = &mut left {
+            *x -= n as u64;
         }
         if chunked {
             let hdr = format!("{:x}\r\n", n);
@@ -1170,14 +1218,52 @@ pub(crate) async fn write_body<W: AsyncWrite + Unpin>(
     Ok(())
 }
 
-/// Appends `"Name: value\r\n"` for each header in `h`.
+// write_body's for a body in memory.
+pub(crate) async fn write_bytes<W: AsyncWrite + Unpin>(
+    w: &mut W,
+    b: &[u8],
+    chunked: bool,
+    want: Option<u64>,
+) -> io::Result<()> {
+    if chunked {
+        if !b.is_empty() {
+            let hdr = format!("{:x}\r\n", b.len());
+            w.write_all(hdr.as_bytes()).await?;
+            w.write_all(b).await?;
+            w.write_all(b"\r\n").await?;
+        }
+        return w.write_all(b"0\r\n\r\n").await;
+    }
+    let len = b.len() as u64;
+    let want = want.unwrap_or(len);
+    let n = if want < len { want as usize } else { b.len() };
+    w.write_all(&b[..n]).await?;
+    if want > len {
+        Err(short_body())
+    } else {
+        Ok(())
+    }
+}
+
+pub(crate) fn short_body() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::UnexpectedEof,
+        "the body ended before its Content-Length",
+    )
+}
+
+/// Appends `"Name: value\r\n"` for each header in `h` (but none whose name
+/// is not one: it could end the line).
 pub(crate) fn put_headers(out: &mut String, h: &HeaderMap) {
     for (k, v) in h.iter() {
+        if !valid_name(k.as_str()) {
+            continue;
+        }
         put_name(out, k.as_str());
         out.push_str(": ");
-        // No CR or LF in values (header injection).
+        // No CR, LF or NUL in values (header injection).
         for c in v.chars() {
-            if c != '\r' && c != '\n' {
+            if c != '\r' && c != '\n' && c != '\0' {
                 out.push(c);
             }
         }

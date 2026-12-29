@@ -5,10 +5,16 @@
 
 #[cfg(not(target_os = "js"))]
 use std::{
-    io::{self, AsyncWriteExt, aio::BufReader},
+    future::{Future, poll_fn},
+    io::{
+        self, AsyncBufRead, AsyncWriteExt,
+        aio::{BufReader, ReadHalf, WriteHalf},
+    },
     net::{IpAddr, SocketAddr, TcpStream, lookup_host},
+    pin::Pin,
     sync::{Mutex, MutexGuard, Weak},
-    time::timeout_at,
+    task::{AbortHandle, Context, Poll},
+    time::{Sleep, sleep, timeout_at},
 };
 use std::{
     sync::{Arc, LazyLock},
@@ -20,7 +26,7 @@ use base64::{Engine, engine::general_purpose::STANDARD as BASE64_STANDARD};
 use tls::{Certificate, TlsConnector};
 #[cfg(not(target_os = "js"))]
 use url::Host;
-use url::Url;
+use url::{Url, percent_encoding::percent_decode_str};
 
 use crate::{Body, Error, ErrorKind, HeaderMap, Method, Request, Response, Version, target_of};
 #[cfg(not(target_os = "js"))]
@@ -109,11 +115,68 @@ pub async fn post<U: IntoUrl, B: Into<Body>>(url: U, body: B) -> Result<Response
     LazyLock::force(&DEFAULT).post(url).body(body).send().await
 }
 
+// An HTTP/1.1 connection, its two ways apart: a body is sent while the
+// response comes.
+#[cfg(not(target_os = "js"))]
+struct Conn {
+    r: BufReader<ReadHalf<NetStream>>,
+    w: WriteHalf<NetStream>,
+}
+
+#[cfg(not(target_os = "js"))]
+impl Conn {
+    fn new(net: NetStream) -> Conn {
+        let (r, w) = io::aio::split(net);
+        Conn {
+            r: BufReader::new(r),
+            w,
+        }
+    }
+
+    // Whether the server neither closed it nor sent something on it while it
+    // was idle (whatever that is, it answers no request to come).
+    async fn is_quiet(&mut self) -> bool {
+        poll_fn(|cx: &mut Context| {
+            Poll::Ready(Pin::new(&mut self.r).poll_fill_buf(cx).is_pending())
+        })
+        .await
+    }
+}
+
+// A request's body on its way: bytes are shared, to be sent again if need be.
+#[cfg(not(target_os = "js"))]
+#[derive(Clone)]
+pub(crate) enum Payload {
+    Bytes(Arc<Vec<u8>>),
+    Stream(Arc<Mutex<Option<Body>>>),
+}
+
+#[cfg(not(target_os = "js"))]
+impl Payload {
+    // Takes the body (an empty one is left).
+    pub(crate) fn of(body: &mut Body) -> Payload {
+        match body.take_bytes() {
+            Some(b) => Payload::Bytes(Arc::new(b)),
+            None => {
+                let b = std::mem::replace(body, Body::empty());
+                Payload::Stream(Arc::new(Mutex::new(Some(b))))
+            }
+        }
+    }
+
+    // Puts bytes back (copied only if they are still being sent).
+    pub(crate) fn restore(self, body: &mut Body) {
+        if let Payload::Bytes(b) = self {
+            *body = Body::from_bytes(Arc::try_unwrap(b).unwrap_or_else(|b| b.to_vec()));
+        }
+    }
+}
+
 // An idle HTTP/1.1 connection stored in the client pool.
 #[cfg(not(target_os = "js"))]
 struct IdleConn {
     key: String,
-    conn: BufReader<NetStream>,
+    conn: Conn,
     idle_since: Instant,
     idle_timeout: Option<Duration>,
 }
@@ -181,7 +244,7 @@ fn lock_pool<'a>(m: &'a Mutex<Pool>) -> MutexGuard<'a, Pool> {
 // Returns a keep-alive HTTP/1.1 connection to `pool`, pruning expired entries
 // and closing dropped connections outside the mutex lock.
 #[cfg(not(target_os = "js"))]
-fn put_idle(pool: &Arc<Mutex<Pool>>, key: String, conn: BufReader<NetStream>) {
+fn put_idle(pool: &Arc<Mutex<Pool>>, key: String, conn: Conn) {
     let (expired, rejected) = {
         let mut g = lock_pool(pool);
         let expired = g.take_expired();
@@ -211,6 +274,8 @@ struct ClientInner {
     #[cfg(not(target_os = "js"))]
     user_agent: String,
     headers: HeaderMap,
+    #[cfg(not(target_os = "js"))]
+    max_headers: usize,
     #[cfg(not(target_os = "js"))]
     tls_roots: Vec<Certificate>,
     #[cfg(not(target_os = "js"))]
@@ -261,6 +326,8 @@ pub struct ClientBuilder {
     #[cfg(not(target_os = "js"))]
     user_agent: String,
     headers: HeaderMap,
+    #[cfg(not(target_os = "js"))]
+    max_headers: usize,
     #[cfg(not(target_os = "js"))]
     pool_max_idle: usize,
     #[cfg(not(target_os = "js"))]
@@ -334,8 +401,9 @@ impl ClientBuilder {
     /// `Location` header. After 301, 302 and 303 it sends a `GET` without
     /// a body (a `HEAD` stays a `HEAD`); after 307 and 308 the same method
     /// and body (a streaming body cannot be sent again, so the 3xx response
-    /// is returned). `Authorization` and `Cookie` headers are stripped on
-    /// cross-host redirects.
+    /// is returned). From a redirect to another host or port on,
+    /// `Authorization`, `Proxy-Authorization` and `Cookie` headers are left
+    /// out, the default ones too.
     pub fn max_redirects(mut self, n: usize) -> ClientBuilder {
         self.max_redirects = n;
         self
@@ -358,6 +426,14 @@ impl ClientBuilder {
     /// one of the same name.
     pub fn default_headers(mut self, h: HeaderMap) -> ClientBuilder {
         self.headers = h;
+        self
+    }
+
+    /// Sets the most header fields a response may have (1000 by default); one
+    /// with more is an error.
+    #[cfg(not(target_os = "js"))]
+    pub fn max_headers(mut self, n: usize) -> ClientBuilder {
+        self.max_headers = n;
         self
     }
 
@@ -449,6 +525,7 @@ impl ClientBuilder {
                 max_redirects: self.max_redirects,
                 user_agent: self.user_agent,
                 headers: self.headers,
+                max_headers: self.max_headers,
                 tls_roots: self.tls_roots,
                 tls_built_in_roots: self.tls_built_in_roots,
                 tls_invalid_certs: self.tls_invalid_certs,
@@ -499,6 +576,7 @@ impl Client {
             max_redirects: 10,
             user_agent: "fero-http/1.0".to_string(),
             headers: HeaderMap::new(),
+            max_headers: 1000,
             pool_max_idle: 32,
             pool_idle_timeout: Some(Duration::from_secs(90)),
             tls_roots: Vec::new(),
@@ -611,9 +689,16 @@ impl Client {
     ) -> Result<Response, Error> {
         let deadline = timeout.map(|d| Instant::now() + d);
         let mut redirects = 0usize;
+        // (The defaults of requests past a redirect to another host.)
+        let mut stripped: Option<HeaderMap> = None;
         loop {
+            take_credentials(&mut req);
+            let defaults = stripped.as_ref().unwrap_or(&self.inner.headers);
+            check_names(&req.headers)
+                .and_then(|_| check_names(defaults))
+                .map_err(|e| e.with_url(req.url.clone()))?;
             let replayable_body = req.body.as_bytes().is_some();
-            let resp = self.send_once(&mut req, deadline).await?;
+            let resp = self.send_once(&mut req, defaults, deadline).await?;
             let code = resp.status.as_u16();
             let loc_opt = resp.headers.get("location").map(|l| l.to_string());
             if !(code == 301 || code == 302 || code == 303 || code == 307 || code == 308)
@@ -654,8 +739,12 @@ impl Client {
             if next.host_str() != req.url.host_str()
                 || next.port_or_known_default() != req.url.port_or_known_default()
             {
-                req.headers.remove("authorization");
-                req.headers.remove("cookie");
+                let mut d = stripped.unwrap_or_else(|| self.inner.headers.clone());
+                for name in SENSITIVE.iter() {
+                    req.headers.remove(*name);
+                    d.remove(*name);
+                }
+                stripped = Some(d);
             }
             req.target = target_of(&next);
             req.url = next;
@@ -668,15 +757,17 @@ impl Client {
     async fn send_once(
         &self,
         req: &mut Request,
+        defaults: &HeaderMap,
         deadline: Option<Instant>,
     ) -> Result<Response, Error> {
-        super::fetch::round_trip(req, &self.inner.headers, deadline).await
+        super::fetch::round_trip(req, defaults, deadline).await
     }
 
     #[cfg(not(target_os = "js"))]
     async fn send_once(
         &self,
         req: &mut Request,
+        defaults: &HeaderMap,
         deadline: Option<Instant>,
     ) -> Result<Response, Error> {
         let url = req.url.clone();
@@ -703,7 +794,7 @@ impl Client {
         // Reuse an existing HTTP/2 connection to this origin if available.
         if h2_ok {
             if let Some(cc) = self.find_h2(key.as_str()) {
-                match self.h2_trip(&cc, req, &url, deadline).await {
+                match self.h2_trip(&cc, req, defaults, &url, deadline).await {
                     Ok(r) => return Ok(r),
                     Err(Some(e)) => return Err(e),
                     Err(None) => {
@@ -721,7 +812,7 @@ impl Client {
         let head = if h2_prior_plain {
             String::new()
         } else {
-            self.request_head(req, url.port().is_some(), host.as_str(), port)
+            self.request_head(req, defaults, url.port().is_some(), host.as_str(), port)
         };
 
         // A pooled HTTP/1.1 connection may have been closed by the server:
@@ -729,23 +820,23 @@ impl Client {
         let mut attempt = 0usize;
         loop {
             let (conn, reused) = if !h2_prior_plain {
-                match self.take_idle(key.as_str()) {
+                match self.take_idle(key.as_str()).await {
                     Some(c) => (c, true),
                     None => {
                         let net = self.connect(key.as_str(), &url, port, deadline).await?;
                         let is_h2 = h2_ok && net.alpn_protocol().is_some_and(|p| p == b"h2");
                         if is_h2 {
                             return self
-                                .start_and_trip_h2(net, key.as_str(), req, &url, deadline)
+                                .start_and_trip_h2(net, key.as_str(), req, defaults, &url, deadline)
                                 .await;
                         }
-                        (BufReader::new(net), false)
+                        (Conn::new(net), false)
                     }
                 }
             } else {
                 let net = self.connect(key.as_str(), &url, port, deadline).await?;
                 return self
-                    .start_and_trip_h2(net, key.as_str(), req, &url, deadline)
+                    .start_and_trip_h2(net, key.as_str(), req, defaults, &url, deadline)
                     .await;
             };
 
@@ -771,10 +862,13 @@ impl Client {
         net: NetStream,
         key: &str,
         req: &mut Request,
+        defaults: &HeaderMap,
         url: &Url,
         deadline: Option<Instant>,
     ) -> Result<Response, Error> {
-        let cc = match wire::with_deadline(deadline, h2c::start(net, key)).await {
+        let cc = match wire::with_deadline(deadline, h2c::start(net, key, self.inner.max_headers))
+            .await
+        {
             Ok(cc) => cc,
             Err(e) => {
                 let x = if e.kind() == io::ErrorKind::TimedOut {
@@ -788,7 +882,7 @@ impl Client {
             }
         };
         self.add_h2(cc.clone());
-        match self.h2_trip(&cc, req, url, deadline).await {
+        match self.h2_trip(&cc, req, defaults, url, deadline).await {
             Ok(r) => Ok(r),
             Err(Some(e)) => Err(e),
             Err(None) => {
@@ -824,20 +918,21 @@ impl Client {
         &self,
         cc: &ClientConn,
         req: &mut Request,
+        client_defaults: &HeaderMap,
         url: &Url,
         deadline: Option<Instant>,
     ) -> Result<Response, Option<Error>> {
         let mut defaults = HeaderMap::new();
         if !req.headers.contains_key("user-agent")
-            && !self.inner.headers.contains_key("user-agent")
+            && !client_defaults.contains_key("user-agent")
             && !self.inner.user_agent.is_empty()
         {
             defaults.append("user-agent", self.inner.user_agent.as_str());
         }
-        if !req.headers.contains_key("accept") && !self.inner.headers.contains_key("accept") {
+        if !req.headers.contains_key("accept") && !client_defaults.contains_key("accept") {
             defaults.append("accept", "*/*");
         }
-        for (k, v) in self.inner.headers.iter() {
+        for (k, v) in client_defaults.iter() {
             defaults.append(k.as_str(), v.as_str());
         }
         match cc.round_trip(req, url, &defaults, deadline).await {
@@ -857,7 +952,14 @@ impl Client {
     }
 
     #[cfg(not(target_os = "js"))]
-    fn request_head(&self, req: &Request, explicit_port: bool, host: &str, port: u16) -> String {
+    fn request_head(
+        &self,
+        req: &Request,
+        client_defaults: &HeaderMap,
+        explicit_port: bool,
+        host: &str,
+        port: u16,
+    ) -> String {
         let mut h = String::with_capacity(256);
         h.push_str(req.method.as_str());
         h.push(' ');
@@ -872,7 +974,7 @@ impl Client {
             h.push_str("\r\n");
         }
         if !req.headers.contains_key("user-agent")
-            && !self.inner.headers.contains_key("user-agent")
+            && !client_defaults.contains_key("user-agent")
             && !self.inner.user_agent.is_empty()
         {
             let _ = std::fmt::write(
@@ -880,11 +982,11 @@ impl Client {
                 format_args!("User-Agent: {}\r\n", self.inner.user_agent),
             );
         }
-        if !req.headers.contains_key("accept") && !self.inner.headers.contains_key("accept") {
+        if !req.headers.contains_key("accept") && !client_defaults.contains_key("accept") {
             h.push_str("Accept: */*\r\n");
         }
         let mut defaults = HeaderMap::new();
-        for (k, v) in self.inner.headers.iter() {
+        for (k, v) in client_defaults.iter() {
             if !req.headers.contains_key(k.as_str()) {
                 defaults.append(k.as_str(), v.as_str());
             }
@@ -908,23 +1010,28 @@ impl Client {
     }
 
     #[cfg(not(target_os = "js"))]
-    fn take_idle(&self, key: &str) -> Option<BufReader<NetStream>> {
-        let (expired, found) = {
-            let mut g = lock_pool(&self.inner.pool);
-            let expired = g.take_expired();
-            let mut found: Option<BufReader<NetStream>> = None;
-            let mut i = g.idle.len();
-            while i > 0 {
-                i -= 1;
-                if g.idle[i].key == key {
-                    found = Some(g.idle.remove(i).conn);
-                    break;
+    async fn take_idle(&self, key: &str) -> Option<Conn> {
+        loop {
+            let (expired, found) = {
+                let mut g = lock_pool(&self.inner.pool);
+                let expired = g.take_expired();
+                let mut found: Option<Conn> = None;
+                let mut i = g.idle.len();
+                while i > 0 {
+                    i -= 1;
+                    if g.idle[i].key == key {
+                        found = Some(g.idle.remove(i).conn);
+                        break;
+                    }
                 }
+                (expired, found)
+            };
+            drop(expired);
+            let mut conn = found?;
+            if conn.is_quiet().await {
+                return Some(conn);
             }
-            (expired, found)
-        };
-        drop(expired);
-        found
+        }
     }
 
     #[cfg(not(target_os = "js"))]
@@ -1077,53 +1184,81 @@ impl Client {
     #[cfg(not(target_os = "js"))]
     async fn round_trip(
         &self,
-        mut conn: BufReader<NetStream>,
+        conn: Conn,
         key: &str,
         req: &mut Request,
         head: &str,
         url: &Url,
         deadline: Option<Instant>,
     ) -> Result<Response, Error> {
-        let write_res =
-            wire::with_deadline(deadline, write_request(conn.get_mut(), head, req)).await;
-        if let Err(e) = write_res {
-            return Err(Error::from(e).with_url(url.clone()));
-        }
-
-        // Read the status line and headers, skipping 1xx responses except 101.
-        let (version, code, headers) = loop {
-            let line =
-                match wire::with_head_deadline(deadline, wire::read_line(&mut conn, 65536)).await {
-                    Ok(Some(l)) => l,
-                    Ok(None) => {
-                        return Err(Error::new(
-                            ErrorKind::Connect,
-                            "connection closed before the response",
-                        )
-                        .with_url(url.clone()));
+        let Conn { mut r, w } = conn;
+        let chunked = req.headers.contains_key("transfer-encoding")
+            || (req.body.len().is_none() && !req.headers.contains_key("content-length"));
+        let want = wire::told_length(&req.headers, req.body.len());
+        // The request goes while the response comes: servers may answer before
+        // they have the whole body, or only read on when the answer is read.
+        let payload = Payload::of(&mut req.body);
+        let f: Pin<Box<dyn Future<Output = Sent> + Send>> = Box::pin(write_request(
+            w,
+            head.to_string(),
+            payload.clone(),
+            chunked,
+            want,
+            deadline,
+        ));
+        let mut send = Some(f);
+        let mut sent: Option<Sent> = None;
+        let got = {
+            let mut read = Box::pin(wire::with_head_deadline(
+                deadline,
+                read_response_head(&mut r, self.inner.max_headers),
+            ));
+            let mut wait: Option<Sleep> = None;
+            poll_fn(|cx: &mut Context| {
+                if let Some(f) = &mut send {
+                    if let Poll::Ready(x) = f.as_mut().poll(cx) {
+                        send = None;
+                        // A server that refuses a body answers, then closes:
+                        // its answer may be there.
+                        if let Err(e) = &x.1 {
+                            wait = Some(sleep(if is_closed(e) {
+                                Duration::from_secs(1)
+                            } else {
+                                Duration::ZERO
+                            }));
+                        }
+                        sent = Some(x);
                     }
-                    Err(e) => return Err(head_error(e).with_url(url.clone())),
-                };
-            let (v, c) = match parse_status_line(line.as_str()) {
-                Some(x) => x,
-                None => {
-                    return Err(Error::new(
-                        ErrorKind::Protocol,
-                        format!("malformed status line {:?}", line),
-                    )
-                    .with_url(url.clone()));
                 }
-            };
-            let h = match wire::with_head_deadline(deadline, wire::read_headers(&mut conn, 1 << 20))
-                .await
-            {
-                Ok(h) => h,
-                Err(e) => return Err(head_error(e).with_url(url.clone())),
-            };
-            if c >= 100 && c < 200 && c != 101 {
-                continue;
+                if let Poll::Ready(x) = read.as_mut().poll(cx) {
+                    return Poll::Ready(x);
+                }
+                match &mut wait {
+                    Some(t) => Pin::new(t).poll(cx).map(|_| Ok(None)),
+                    None => Poll::Pending,
+                }
+            })
+            .await
+        };
+        let write_err = match &mut sent {
+            Some(x) => std::mem::replace(&mut x.1, Ok(())).err(),
+            None => None,
+        };
+        let (version, code, headers) = match got {
+            Ok(Some(x)) => x,
+            other => {
+                drop(send);
+                drop(sent);
+                payload.restore(&mut req.body);
+                let e = match (write_err, other) {
+                    (Some(e), _) => Error::from(e),
+                    (None, Err(e)) => head_error(e),
+                    (None, Ok(_)) => {
+                        Error::new(ErrorKind::Connect, "connection closed before the response")
+                    }
+                };
+                return Err(e.with_url(url.clone()));
             }
-            break (v, c, h);
         };
 
         let no_body =
@@ -1136,21 +1271,47 @@ impl Client {
                 Err(e) => return Err(head_error(e).with_url(url.clone())),
             }
         };
+        // (Not after both framings, RFC 9112 6.1: what follows is doubtful.)
         let keep = mode != wire::TO_CLOSE
+            && code != 101
+            && write_err.is_none()
+            && !(headers.contains_key("transfer-encoding")
+                && headers.contains_key("content-length"))
             && !headers.has_token("connection", "close")
             && !req.headers.has_token("connection", "close")
             && (version == Version::HTTP_11 || headers.has_token("connection", "keep-alive"));
 
-        let mut inc = Incoming::new(conn, mode, len).with_deadline(deadline);
-        if keep {
-            let weak_pool: Weak<Mutex<Pool>> = Arc::downgrade(&self.inner.pool);
-            let pool_key = key.to_string();
-            inc = inc.with_on_done(move |c: BufReader<NetStream>| {
-                if let Some(pool) = weak_pool.upgrade() {
-                    put_idle(&pool, pool_key, c);
+        // The rest of the request goes on for as long as the response is read.
+        let back: Arc<Mutex<Option<WriteHalf<NetStream>>>> =
+            Arc::new(Mutex::new(sent.map(|x| x.0)));
+        let rest = send.map(|f| {
+            let back = back.clone();
+            let task = std::task::spawn(async move {
+                let (w, res) = f.await;
+                if res.is_ok() {
+                    *back.lock().unwrap_or_else(|e| e.into_inner()) = Some(w);
                 }
             });
+            AbortOnDrop(task.abort_handle())
+        });
+        if code == 307 || code == 308 {
+            payload.restore(&mut req.body);
         }
+
+        let weak_pool: Weak<Mutex<Pool>> = Arc::downgrade(&self.inner.pool);
+        let pool_key = key.to_string();
+        let inc = Incoming::new(r, mode, len)
+            .with_deadline(deadline)
+            .with_on_done(move |r: BufReader<ReadHalf<NetStream>>| {
+                // Pooled if nothing is left of either message.
+                let w = back.lock().unwrap_or_else(|e| e.into_inner()).take();
+                drop(rest);
+                if let (Some(w), Some(pool)) = (w, weak_pool.upgrade()) {
+                    if keep && r.buffer().is_empty() {
+                        put_idle(&pool, pool_key, Conn { r, w });
+                    }
+                }
+            });
         let body_len = if mode == wire::LEN { Some(len) } else { None };
         let mut resp = Response::new(StatusCode(code));
         resp.version = version;
@@ -1161,34 +1322,135 @@ impl Client {
     }
 }
 
-// Writes an HTTP/1.1 request head and body to `w` and flushes.
+// Whether a write failed because the peer closed the connection.
 #[cfg(not(target_os = "js"))]
-async fn write_request(w: &mut NetStream, head: &str, req: &mut Request) -> io::Result<()> {
-    let chunked = req.body.len().is_none() && !req.headers.contains_key("content-length");
-    // Coalesce the head and a short in-memory body into one write.
-    let coalesced: Option<Vec<u8>> = if !chunked {
-        match req.body.as_bytes() {
-            Some(b) if b.len() <= 16384 => {
-                let mut all: Vec<u8> = Vec::with_capacity(head.len() + b.len());
-                all.extend_from_slice(head.as_bytes());
-                all.extend_from_slice(b);
-                Some(all)
-            }
-            _ => None,
-        }
-    } else {
-        None
-    };
-    match coalesced {
-        Some(all) => {
-            w.write_all(all.as_slice()).await?;
-        }
-        None => {
-            w.write_all(head.as_bytes()).await?;
-            wire::write_body(w, &mut req.body, chunked).await?;
+fn is_closed(e: &io::Error) -> bool {
+    match e.kind() {
+        io::ErrorKind::BrokenPipe
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::NotConnected => true,
+        _ => false,
+    }
+}
+
+// Stops a task (sending a request's body) when dropped.
+#[cfg(not(target_os = "js"))]
+struct AbortOnDrop(AbortHandle);
+
+#[cfg(not(target_os = "js"))]
+impl Drop for AbortOnDrop {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+// Headers not sent past a redirect to another host (as reqwest).
+const SENSITIVE: [&str; 5] = [
+    "authorization",
+    "cookie",
+    "cookie2",
+    "proxy-authorization",
+    "www-authenticate",
+];
+
+// Takes `user:password@` out of the request's URL (which responses and errors
+// show) for an Authorization header, unless it has one.
+fn take_credentials(req: &mut Request) {
+    if req.url.username().is_empty() && req.url.password().is_none() {
+        return;
+    }
+    let mut cred = percent_decode_str(req.url.username()).collect::<Vec<u8>>();
+    cred.push(b':');
+    cred.extend(percent_decode_str(req.url.password().unwrap_or("")));
+    let _ = req.url.set_username("");
+    let _ = req.url.set_password(None);
+    if !req.headers.contains_key("authorization") {
+        let value = format!("Basic {}", BASE64_STANDARD.encode(cred.as_slice()));
+        req.headers.insert("authorization", value.as_str());
+    }
+}
+
+// Refuses names that are not tokens: they could end the line and start another
+// header.
+fn check_names(h: &HeaderMap) -> Result<(), Error> {
+    for (k, _) in h.iter() {
+        // (js-wasm32: options of fetch, see fetch.fr.)
+        let ok = k.starts_with("js.fetch:") || k.as_bytes().iter().all(|c| crate::is_token(*c));
+        if k.is_empty() || !ok {
+            return Err(Error::new(
+                ErrorKind::Builder,
+                format!("invalid header name {:?}", k),
+            ));
         }
     }
-    w.flush().await
+    Ok(())
+}
+
+// Reads the status line and headers, skipping 1xx responses except 101
+// (`None`: the connection was closed before any).
+#[cfg(not(target_os = "js"))]
+async fn read_response_head(
+    r: &mut BufReader<ReadHalf<NetStream>>,
+    max_headers: usize,
+) -> Result<Option<(Version, u16, HeaderMap)>, wire::HeadError> {
+    loop {
+        let Some(line) = wire::read_line(r, 65536).await? else {
+            return Ok(None);
+        };
+        let Some((v, c)) = parse_status_line(line.as_str()) else {
+            return Err(wire::HeadError::Io(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("malformed status line {:?}", line),
+            )));
+        };
+        let h = wire::read_headers(r, 1 << 20, max_headers).await?;
+        if c >= 100 && c < 200 && c != 101 {
+            continue;
+        }
+        return Ok(Some((v, c, h)));
+    }
+}
+
+// The writing half given back, and whether all was written.
+#[cfg(not(target_os = "js"))]
+type Sent = (WriteHalf<NetStream>, io::Result<()>);
+
+// Writes an HTTP/1.1 request head and body and flushes.
+#[cfg(not(target_os = "js"))]
+async fn write_request(
+    mut w: WriteHalf<NetStream>,
+    head: String,
+    payload: Payload,
+    chunked: bool,
+    want: Option<u64>,
+    deadline: Option<Instant>,
+) -> Sent {
+    let res = wire::with_deadline(deadline, async {
+        match payload {
+            Payload::Bytes(b) => {
+                // Coalesce the head and a short body into one write.
+                if !chunked && b.len() <= 16384 && want == Some(b.len() as u64) {
+                    let mut all = head.into_bytes();
+                    all.extend_from_slice(b.as_slice());
+                    w.write_all(all.as_slice()).await?;
+                } else {
+                    w.write_all(head.as_bytes()).await?;
+                    wire::write_bytes(&mut w, b.as_slice(), chunked, want).await?;
+                }
+            }
+            Payload::Stream(b) => {
+                w.write_all(head.as_bytes()).await?;
+                let body = b.lock().unwrap_or_else(|e| e.into_inner()).take();
+                if let Some(mut body) = body {
+                    wire::write_body(&mut w, &mut body, chunked, want).await?;
+                }
+            }
+        }
+        w.flush().await
+    })
+    .await;
+    (w, res)
 }
 
 // Whether `req` may be sent again after failing on a reused connection:
@@ -1380,6 +1642,9 @@ impl RequestBuilder {
 #[cfg(not(target_os = "js"))]
 fn head_error(e: wire::HeadError) -> Error {
     match e {
+        wire::HeadError::Io(x) if x.kind() == io::ErrorKind::InvalidData => {
+            Error::new(ErrorKind::Protocol, x.to_string())
+        }
         wire::HeadError::Io(x) => Error::from(x),
         wire::HeadError::Refused(_, m) => Error::new(ErrorKind::Protocol, m),
     }

@@ -176,10 +176,30 @@ const STATIC: [(&'static str, &'static str); 61] = [
     ("www-authenticate", ""),
 ];
 
+// An entry of a dynamic table. Its size is counted from the bytes sent:
+// text that is not UTF-8 has another length here, and the peer's table must
+// evict the same entries.
+#[derive(Clone)]
+struct Entry {
+    f: HeaderField,
+    name_len: usize,
+    size: usize,
+}
+
+impl Entry {
+    fn new(f: HeaderField) -> Entry {
+        Entry {
+            name_len: f.name.len(),
+            size: f.size(),
+            f,
+        }
+    }
+}
+
 // A dynamic table: the newest entry last (index 62 of the whole).
 #[derive(Clone, Default)]
 struct Table {
-    ents: Vec<HeaderField>,
+    ents: Vec<Entry>,
     size: usize,
     max: usize,
 }
@@ -190,14 +210,14 @@ impl Table {
     }
 
     // Entry k (0: the newest).
-    fn get(&self, k: usize) -> &HeaderField {
+    fn get(&self, k: usize) -> &Entry {
         &self.ents[self.ents.len() - 1 - k]
     }
 
     fn evict_to(&mut self, max: usize) {
         let mut n = 0;
         while self.size > max {
-            self.size -= self.ents[n].size();
+            self.size -= self.ents[n].size;
             n += 1;
         }
         if n > 0 {
@@ -211,15 +231,15 @@ impl Table {
     }
 
     // (An entry bigger than the table empties it, RFC 7541 4.4.)
-    fn add(&mut self, f: HeaderField) {
-        let s = f.size();
+    fn add(&mut self, e: Entry) {
+        let s = e.size;
         if s > self.max {
             self.evict_to(0);
             return;
         }
         self.evict_to(self.max - s);
         self.size += s;
-        self.ents.push(f);
+        self.ents.push(e);
     }
 }
 
@@ -397,7 +417,7 @@ impl Encoder {
         }
         put_string(out, f.value.as_str());
         if indexing {
-            self.table.add(f.clone());
+            self.table.add(Entry::new(f.clone()));
         }
     }
 
@@ -416,7 +436,7 @@ impl Encoder {
             }
         }
         for k in 0..self.table.len() {
-            let e = self.table.get(k);
+            let e = &self.table.get(k).f;
             if e.name == f.name {
                 if !f.sensitive && e.value == f.value {
                     return (STATIC.len() + 1 + k, true);
@@ -445,6 +465,7 @@ pub struct Decoder {
     // SETTINGS_HEADER_TABLE_SIZE).
     allowed: usize,
     max_string: usize,
+    max_list: usize,
 }
 
 impl Decoder {
@@ -459,6 +480,7 @@ impl Decoder {
             },
             allowed: max,
             max_string: 0,
+            max_list: 0,
         }
     }
 
@@ -479,7 +501,21 @@ impl Decoder {
         self.max_string = n;
     }
 
+    /// The largest header list to return (0: any), as the sum of the
+    /// fields' sizes ([`HeaderField::size`], of the bytes sent). A block may
+    /// be a thousand times smaller than its fields, so set this for blocks
+    /// of untrusted peers.
+    pub fn set_max_header_list_size(&mut self, n: usize) {
+        self.max_list = n;
+    }
+
     /// Decodes a whole header block and returns its fields, in order.
+    ///
+    /// Of a list larger than
+    /// [`set_max_header_list_size`](Decoder::set_max_header_list_size)
+    /// allows, the fields up to the first that passes the limit are
+    /// returned, so their sizes add up to more than the limit. The rest is
+    /// still decoded, to keep the dynamic table right.
     ///
     /// # Errors
     ///
@@ -498,18 +534,35 @@ impl Decoder {
     /// ```
     pub fn decode_full(&mut self, b: &[u8]) -> Result<Vec<HeaderField>, DecodingError> {
         let mut out: Vec<HeaderField> = Vec::new();
+        let mut size = 0;
         let mut pos = 0;
         while pos < b.len() {
             let c = b[pos];
+            let keep = self.max_list == 0 || size <= self.max_list;
             if c & 128 != 0 {
                 // Indexed (6.1).
                 let i = read_int(b, &mut pos, 7)?;
-                out.push(self.at(i)?);
+                if i > 0 && i <= STATIC.len() as u64 {
+                    if keep {
+                        let e = STATIC[i as usize - 1];
+                        out.push(HeaderField::new(e.0, e.1));
+                        size += e.0.len() + e.1.len() + 32;
+                    }
+                    continue;
+                }
+                let e = self.at(i)?;
+                if keep {
+                    size += e.size;
+                    out.push(e.f.clone());
+                }
             } else if c & 192 == 64 {
                 // Literal with incremental indexing (6.2.1).
-                let f = self.literal(b, &mut pos, 6, false)?;
-                self.table.add(f.clone());
-                out.push(f);
+                let e = self.literal(b, &mut pos, 6, false)?;
+                if keep {
+                    size += e.size;
+                    out.push(e.f.clone());
+                }
+                self.table.add(e);
             } else if c & 224 == 32 {
                 // Dynamic table size update (6.3): only before the fields.
                 if !out.is_empty() {
@@ -523,26 +576,26 @@ impl Decoder {
             } else {
                 // Without indexing (6.2.2), never indexed (6.2.3).
                 let never = c & 16 != 0;
-                out.push(self.literal(b, &mut pos, 4, never)?);
+                let e = self.literal(b, &mut pos, 4, never)?;
+                if keep {
+                    size += e.size;
+                    out.push(e.f);
+                }
             }
         }
         Ok(out)
     }
 
-    fn at(&self, i: u64) -> Result<HeaderField, DecodingError> {
-        let i = i as usize;
+    // Entry i of the dynamic table, counted after the static one.
+    fn at(&self, i: u64) -> Result<&Entry, DecodingError> {
         if i == 0 {
             return Err(bad("index 0"));
         }
-        if i <= STATIC.len() {
-            let e = STATIC[i - 1];
-            return Ok(HeaderField::new(e.0, e.1));
-        }
-        let k = i - STATIC.len() - 1;
+        let k = (i - STATIC.len() as u64 - 1) as usize;
         if k >= self.table.len() {
             return Err(bad("index out of the table"));
         }
-        Ok(self.table.get(k).clone())
+        Ok(self.table.get(k))
     }
 
     fn literal(
@@ -551,22 +604,31 @@ impl Decoder {
         pos: &mut usize,
         n: u32,
         sensitive: bool,
-    ) -> Result<HeaderField, DecodingError> {
+    ) -> Result<Entry, DecodingError> {
         let i = read_int(b, pos, n)?;
-        let name = if i == 0 {
+        let (name, name_len) = if i == 0 {
             self.string(b, pos)?
+        } else if i <= STATIC.len() as u64 {
+            let name = STATIC[i as usize - 1].0;
+            (name.to_string(), name.len())
         } else {
-            self.at(i)?.name
+            let e = self.at(i)?;
+            (e.f.name.clone(), e.name_len)
         };
-        let value = self.string(b, pos)?;
-        Ok(HeaderField {
-            name,
-            value,
-            sensitive,
+        let (value, value_len) = self.string(b, pos)?;
+        Ok(Entry {
+            f: HeaderField {
+                name,
+                value,
+                sensitive,
+            },
+            name_len,
+            size: name_len + value_len + 32,
         })
     }
 
-    fn string(&self, b: &[u8], pos: &mut usize) -> Result<String, DecodingError> {
+    // A string, and its length in bytes as sent (undone of Huffman coding).
+    fn string(&self, b: &[u8], pos: &mut usize) -> Result<(String, usize), DecodingError> {
         if *pos >= b.len() {
             return Err(bad("truncated header block"));
         }
@@ -589,7 +651,10 @@ impl Decoder {
         if self.max_string > 0 && bytes.len() > self.max_string {
             return Err(bad("string too long"));
         }
-        Ok(String::from_utf8_lossy(bytes.as_slice()).into_owned())
+        Ok((
+            String::from_utf8_lossy(bytes.as_slice()).into_owned(),
+            bytes.len(),
+        ))
     }
 }
 

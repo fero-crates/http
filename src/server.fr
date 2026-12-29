@@ -6,7 +6,10 @@ use std::{
     any::Any,
     boxed::Box,
     future::Future,
-    io::{self, AsyncReadExt, AsyncWriteExt, aio::BufReader},
+    io::{
+        self, AsyncReadExt, AsyncWriteExt,
+        aio::{BufReader, ReadHalf, WriteHalf},
+    },
     net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs},
     pin::Pin,
     sync::{
@@ -15,7 +18,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
     task::{Context, Poll},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use tls::{Identity, TlsAcceptor};
@@ -60,6 +63,7 @@ pub struct Server {
     write_timeout: Option<Duration>,
     idle_timeout: Option<Duration>,
     max_header_bytes: usize,
+    max_headers: usize,
     tls: Option<TlsAcceptor>,
     protocols: Protocols,
 }
@@ -217,8 +221,8 @@ impl Server {
     /// [`Server::local_addr`] tells which.
     ///
     /// The server has no read or write timeouts, a 120-second idle
-    /// timeout, a 1 MiB limit on a request's headers, and speaks
-    /// [`Protocols::default`].
+    /// timeout, limits of 1 MiB and 1000 fields on a request's headers, and
+    /// speaks [`Protocols::default`].
     pub async fn bind<A: ToSocketAddrs>(addr: A) -> io::Result<Server> {
         let l = TcpListener::bind(addr).await?;
         let a = l.local_addr()?;
@@ -231,6 +235,7 @@ impl Server {
             write_timeout: None,
             idle_timeout: Some(Duration::from_secs(120)),
             max_header_bytes: 1 << 20,
+            max_headers: 1000,
             tls: None,
             protocols: Protocols::default(),
         })
@@ -243,6 +248,9 @@ impl Server {
 
     /// Sets the time given to reading a request, including its head and
     /// body (`None`, the default: no limit).
+    ///
+    /// Over HTTP/2 it is the time given to each request's body, from the end
+    /// of its head: past it, reading the body fails.
     pub fn read_timeout(mut self, d: Option<Duration>) -> Server {
         self.read_timeout = d;
         self
@@ -250,7 +258,8 @@ impl Server {
 
     /// Sets the time given to answering a request (`None`, the default: no
     /// limit): a deadline from the end of the request's head until the
-    /// response has been written.
+    /// response has been written. Past it the connection is closed (HTTP/1.1)
+    /// or the stream reset (HTTP/2).
     pub fn write_timeout(mut self, d: Option<Duration>) -> Server {
         self.write_timeout = d;
         self
@@ -277,8 +286,19 @@ impl Server {
     }
 
     /// Sets the most bytes a request's head may have (1 MiB by default).
+    ///
+    /// A request with more is answered with 431. Over HTTP/2 it is the size of
+    /// the header list, uncompressed, with 32 bytes more for each field.
     pub fn max_header_bytes(mut self, n: usize) -> Server {
         self.max_header_bytes = n;
+        self
+    }
+
+    /// Sets the most header fields a request may have (1000 by default).
+    ///
+    /// A request with more is answered with 431.
+    pub fn max_headers(mut self, n: usize) -> Server {
+        self.max_headers = n;
         self
     }
 
@@ -377,6 +397,9 @@ impl Server {
     fn h2_config(&self, scheme: &'static str) -> H2Config {
         H2Config {
             max_header_bytes: self.max_header_bytes,
+            max_headers: self.max_headers,
+            read_timeout: self.read_timeout,
+            write_timeout: self.write_timeout,
             idle_timeout: self.idle_timeout,
             scheme,
             addr: self.addr.to_string(),
@@ -410,12 +433,15 @@ impl Server {
             }
         };
         let scheme: &'static str = if self.tls.is_some() { "https" } else { "http" };
-        let mut r = BufReader::new(net);
+        let is_h2 = net.alpn_protocol().is_some_and(|p| p == b"h2");
+        // (Both ways apart: a handler may answer with the request's body, or
+        // before it has read it.)
+        let (rh, mut w) = io::aio::split(net);
+        let mut r = BufReader::new(rh);
         if self.tls.is_some() {
-            let is_h2 = r.get_ref().alpn_protocol().is_some_and(|p| p == b"h2");
             if is_h2 && self.protocols.http2() {
                 let h2cfg = self.h2_config(scheme);
-                h2s::serve(r, false, h2cfg, remote, handler).await;
+                h2s::serve(r, w, false, h2cfg, remote, handler).await;
                 return;
             }
             if !self.protocols.http1() {
@@ -442,7 +468,7 @@ impl Server {
                 Ok(Some(l)) => l,
                 Ok(None) => break,
                 Err(wire::HeadError::Refused(status, _)) => {
-                    reply_error(r.get_mut(), status, "request line too long").await;
+                    reply_error(&mut w, status, "request line too long").await;
                     break;
                 }
                 Err(_) => break,
@@ -460,7 +486,7 @@ impl Server {
                 };
                 if ok {
                     let h2cfg = self.h2_config(scheme);
-                    h2s::serve(r, true, h2cfg, remote, handler).await;
+                    h2s::serve(r, w, true, h2cfg, remote, handler).await;
                     return;
                 }
                 break;
@@ -483,7 +509,7 @@ impl Server {
                 Ok(x) => x,
                 Err(code) => {
                     reply_error(
-                        r.get_mut(),
+                        &mut w,
                         code,
                         if code == StatusCode::HTTP_VERSION_NOT_SUPPORTED {
                             "unsupported HTTP version"
@@ -497,32 +523,39 @@ impl Server {
             };
             let headers = match wire::with_head_deadline(
                 read_dl,
-                wire::read_headers(&mut r, self.max_header_bytes),
+                wire::read_headers(&mut r, self.max_header_bytes, self.max_headers),
             )
             .await
             {
                 Ok(h) => h,
                 Err(wire::HeadError::Refused(status, msg)) => {
-                    reply_error(r.get_mut(), status, msg).await;
+                    reply_error(&mut w, status, msg).await;
                     break;
                 }
                 Err(wire::HeadError::Io(e)) => {
                     // (A client past the read timeout is not answered, as
                     // Go's.)
                     if e.kind() != io::ErrorKind::TimedOut {
-                        reply_error(r.get_mut(), StatusCode::BAD_REQUEST, e.to_string().as_str())
-                            .await;
+                        reply_error(&mut w, StatusCode::BAD_REQUEST, e.to_string().as_str()).await;
                     }
                     break;
                 }
             };
-            if version == Version::HTTP_11 && !headers.contains_key("host") {
-                reply_error(
-                    r.get_mut(),
-                    StatusCode::BAD_REQUEST,
-                    "missing required Host header",
-                )
-                .await;
+            let hosts = headers.get_all("host");
+            let why = if version == Version::HTTP_11 && hosts.is_empty() {
+                "missing required Host header"
+            } else if hosts.len() > 1 {
+                "more than one Host header"
+            } else if hosts.len() == 1 && !wire::valid_host(hosts[0]) {
+                "malformed Host header"
+            } else if version == Version::HTTP_10 && headers.contains_key("transfer-encoding") {
+                // (RFC 9112 6.1: its framing is faulty.)
+                "Transfer-Encoding in an HTTP/1.0 request"
+            } else {
+                ""
+            };
+            if !why.is_empty() {
+                reply_error(&mut w, StatusCode::BAD_REQUEST, why).await;
                 break;
             }
             let (mode, len) = match wire::framing(&headers) {
@@ -533,7 +566,7 @@ impl Server {
                         wire::HeadError::Refused(s, _) => s,
                         wire::HeadError::Io(_) => StatusCode::BAD_REQUEST,
                     };
-                    reply_error(r.get_mut(), status, e.to_string().as_str()).await;
+                    reply_error(&mut w, status, e.to_string().as_str()).await;
                     break;
                 }
             };
@@ -557,12 +590,7 @@ impl Server {
                 Url::parse(target.as_str())
             };
             let Ok(url) = url else {
-                reply_error(
-                    r.get_mut(),
-                    StatusCode::BAD_REQUEST,
-                    "malformed request target",
-                )
-                .await;
+                reply_error(&mut w, StatusCode::BAD_REQUEST, "malformed request target").await;
                 break;
             };
             let has_body = !(mode == wire::LEN && len == 0);
@@ -571,10 +599,8 @@ impl Server {
                 && version == Version::HTTP_11
             {
                 let ok = wire::with_deadline(write_dl, async {
-                    r.get_mut()
-                        .write_all(b"HTTP/1.1 100 Continue\r\n\r\n")
-                        .await?;
-                    r.get_mut().flush().await
+                    w.write_all(b"HTTP/1.1 100 Continue\r\n\r\n").await?;
+                    w.flush().await
                 })
                 .await
                 .is_ok();
@@ -587,6 +613,11 @@ impl Server {
             } else {
                 headers.has_token("connection", "keep-alive")
             };
+            // (Both framings: the message may be an attack on a proxy that took
+            // the other one, RFC 9112 6.1.)
+            if headers.contains_key("transfer-encoding") && headers.contains_key("content-length") {
+                keep = false;
+            }
             let is_head = method == Method::HEAD;
             let mut req = Request::new(method, url);
             req.target = target;
@@ -594,8 +625,7 @@ impl Server {
             req.headers = headers;
             req.remote = Some(remote);
             let (slot, saved_r) = if has_body {
-                let s: Arc<Mutex<Option<wire::IncomingState<BufReader<NetStream>>>>> =
-                    Arc::new(Mutex::new(None));
+                let s: Slot = Arc::new(Mutex::new(None));
                 let inc = wire::Incoming::new(r, mode, len)
                     .with_deadline(read_dl)
                     .with_return_slot(s.clone());
@@ -619,46 +649,98 @@ impl Server {
             let Ok(mut resp) = (CatchUnwindFut { fut }).await else {
                 break;
             };
-            // Reclaim the connection reader; if the handler left part of the
-            // request body unread, drain up to 256 KiB so keep-alive can reuse
-            // the connection.
-            r = match saved_r {
-                Some(inner) => inner,
-                None => {
-                    let s = slot.unwrap();
-                    let Some(st) = s.lock().unwrap_or_else(|e| e.into_inner()).take() else {
-                        break;
-                    };
-                    let mut inc = wire::Incoming::from_state(st).with_deadline(read_dl);
-                    if !inc.is_done() && !inc.drain(256 * 1024).await {
-                        keep = false;
-                    }
-                    if inc.is_failed() {
-                        keep = false;
-                    }
-                    match inc.into_inner() {
-                        Some(inner) => inner,
-                        None => break,
-                    }
-                }
-            };
             if resp.headers.has_token("connection", "close") {
                 keep = false;
             }
+            // Reclaim the connection's reader; if the handler left part of the
+            // request body unread, drain up to 256 KiB so keep-alive can reuse
+            // the connection. A body still in use is drained after the
+            // response: it may be the response's.
+            let mut unread = false;
+            let mut reader = match (saved_r, &slot) {
+                (Some(inner), _) => Some(inner),
+                (None, Some(s)) => match take_state(s) {
+                    Some(st) => match drain_body(st, read_dl).await {
+                        Ok(inner) => Some(inner),
+                        Err(inner) => {
+                            unread = true;
+                            Some(inner)
+                        }
+                    },
+                    None => {
+                        if resp.body.as_bytes().is_some() {
+                            // (Someone else reads it on.)
+                            keep = false;
+                        }
+                        None
+                    }
+                },
+                (None, None) => None,
+            };
+            keep = keep && !unread;
             let wrote = wire::with_deadline(
                 write_dl,
-                write_response(r.get_mut(), &mut resp, version, is_head, &mut keep),
+                write_response(&mut w, &mut resp, version, is_head, &mut keep),
             )
             .await;
             if wrote.is_err() {
                 break;
             }
-            if !keep {
-                let _ = r.get_mut().shutdown().await;
-                break;
+            drop(resp);
+            if reader.is_none() {
+                if let Some(st) = slot.as_ref().and_then(take_state) {
+                    match drain_body(st, read_dl).await {
+                        Ok(inner) => reader = Some(inner),
+                        Err(inner) => {
+                            unread = true;
+                            reader = Some(inner);
+                        }
+                    }
+                }
+            }
+            match reader {
+                Some(inner) if keep && !unread => r = inner,
+                Some(mut inner) => {
+                    let _ = w.shutdown().await;
+                    // A close with bytes not read resets the connection, and
+                    // the client loses the response: read on for a moment.
+                    if unread {
+                        let _ = std::time::timeout(Duration::from_millis(500), async {
+                            let mut buf = std::vec::from_elem(0u8, 16384);
+                            while inner.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+                        })
+                        .await;
+                    }
+                    break;
+                }
+                None => {
+                    let _ = w.shutdown().await;
+                    break;
+                }
             }
         }
     }
+}
+
+// Where a request's body leaves the connection's reader when it is done with
+// or dropped.
+type Slot = Arc<Mutex<Option<wire::IncomingState<BufReader<ReadHalf<NetStream>>>>>>;
+
+fn take_state(s: &Slot) -> Option<wire::IncomingState<BufReader<ReadHalf<NetStream>>>> {
+    s.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
+// Reads what is left of a request's body, up to 256 KiB: the connection's
+// reader, as an error if the connection cannot take another request.
+async fn drain_body(
+    st: wire::IncomingState<BufReader<ReadHalf<NetStream>>>,
+    deadline: Option<Instant>,
+) -> Result<BufReader<ReadHalf<NetStream>>, BufReader<ReadHalf<NetStream>>> {
+    let mut inc = wire::Incoming::from_state(st).with_deadline(deadline);
+    let ok = inc.is_done() || inc.drain(256 * 1024).await;
+    let ok = ok && !inc.is_failed();
+    let r = inc.into_inner().unwrap();
+    if ok { Ok(r) } else { Err(r) }
 }
 
 // "GET /path HTTP/1.1" -> (method, target, version), or the status to
@@ -668,7 +750,7 @@ fn parse_request_line(line: &str) -> Result<(Method, String, Version), StatusCod
     let m = parts.next().unwrap_or("");
     let t = parts.next().unwrap_or("");
     let v = parts.next().unwrap_or("");
-    if parts.next().is_some() || t.is_empty() {
+    if parts.next().is_some() || t.is_empty() || !wire::valid_target(t) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let Ok(method) = Method::from_bytes(m.as_bytes()) else {
@@ -689,7 +771,7 @@ fn parse_request_line(line: &str) -> Result<(Method, String, Version), StatusCod
 }
 
 // Answers a request that could not be read, and the connection closes.
-async fn reply_error(w: &mut NetStream, code: StatusCode, msg: &str) {
+async fn reply_error(w: &mut WriteHalf<NetStream>, code: StatusCode, msg: &str) {
     let reason = code.canonical_reason().unwrap_or("");
     let s = format!("HTTP/1.1 {} {}\r\nContent-Type: text/plain; charset=utf-8\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{}\n", code.as_u16(), reason, msg.len() + 1, msg);
     let _ = w.write_all(s.as_bytes()).await;
@@ -697,7 +779,7 @@ async fn reply_error(w: &mut NetStream, code: StatusCode, msg: &str) {
 }
 
 async fn write_response(
-    w: &mut NetStream,
+    w: &mut WriteHalf<NetStream>,
     resp: &mut Response,
     version: Version,
     is_head: bool,
@@ -754,8 +836,10 @@ async fn write_response(
         w.write_all(h.as_bytes()).await?;
         return w.flush().await;
     }
+    // The length told: the handler's own, else the body's.
+    let want = wire::told_length(&resp.headers, resp.body.len());
     let combined: Option<Vec<u8>> = match resp.body.as_bytes() {
-        Some(b) if b.len() <= 16384 && !chunked => {
+        Some(b) if b.len() <= 16384 && !chunked && want == Some(b.len() as u64) => {
             let mut all: Vec<u8> = Vec::with_capacity(h.len() + b.len());
             all.extend_from_slice(h.as_bytes());
             all.extend_from_slice(b);
@@ -768,6 +852,6 @@ async fn write_response(
         return w.flush().await;
     }
     w.write_all(h.as_bytes()).await?;
-    wire::write_body(w, &mut resp.body, chunked).await?;
+    wire::write_body(w, &mut resp.body, chunked, want).await?;
     w.flush().await
 }

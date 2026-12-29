@@ -5,7 +5,10 @@ use std::{
     any::Any,
     boxed::Box,
     future::Future,
-    io::{self, AsyncReadExt},
+    io::{
+        self, AsyncReadExt, AsyncWriteExt,
+        aio::{BufReader, ReadHalf, WriteHalf},
+    },
     net::SocketAddr,
     panic::{AssertUnwindSafe, catch_unwind},
     pin::Pin,
@@ -29,6 +32,10 @@ pub(crate) type BoxHandler =
 #[derive(Clone)]
 pub(crate) struct Config {
     pub(crate) max_header_bytes: usize,
+    pub(crate) max_headers: usize,
+    // (Of each request, as HTTP/1.1's.)
+    pub(crate) read_timeout: Option<Duration>,
+    pub(crate) write_timeout: Option<Duration>,
     pub(crate) idle_timeout: Option<Duration>,
     pub(crate) scheme: &'static str,
     // (Requests without :authority or Host.)
@@ -78,7 +85,8 @@ impl std::ops::Drop for HandlerGuard {
 /// Serves HTTP/2 on a connection whose buffered reader `r` is past the client's
 /// preface if `preface_read`; returns when the connection ends.
 pub(crate) async fn serve(
-    mut r: std::io::aio::BufReader<NetStream>,
+    mut r: BufReader<ReadHalf<NetStream>>,
+    mut wh: WriteHalf<NetStream>,
     preface_read: bool,
     cfg: Config,
     remote: SocketAddr,
@@ -86,15 +94,14 @@ pub(crate) async fn serve(
 ) {
     if !preface_read {
         let mut p = [0u8; 24];
-        if r.read_exact(&mut p).await.is_err() || &p[..] != h2::PREFACE.as_bytes() {
-            let mut net = r.into_inner();
-            let _ = net.shutdown().await;
+        let read = wire::with_deadline(wire::after(cfg.read_timeout), r.read_exact(&mut p)).await;
+        if read.is_err() || &p[..] != h2::PREFACE.as_bytes() {
+            let _ = wh.shutdown().await;
             return;
         }
     }
     let leftover = r.buffer().to_vec();
-    let net = r.into_inner();
-    let (rh, wh) = io::aio::split(net);
+    let rh = r.into_inner();
     let settings = Settings {
         stream_window: WINDOW,
         conn_window: WINDOW,
@@ -105,7 +112,7 @@ pub(crate) async fn serve(
     if let Some(d) = cfg.idle_timeout {
         Core::start_idle_timeout(&c, d);
     }
-    let mut fr = io::aio::BufReader::with_capacity(65536, PrefixReader::new(leftover, rh));
+    let mut fr = BufReader::with_capacity(65536, PrefixReader::new(leftover, rh));
     let cfg = Arc::new(cfg);
     let rc = c.clone();
     rc.read_loop(
@@ -170,7 +177,9 @@ fn on_headers(
         return Ok(());
     };
     let guard = HandlerGuard { c: c.clone() };
-    let mut req = match request(c, &st, cfg, fields, end) {
+    let read_dl = wire::after(cfg.read_timeout);
+    let write_dl = wire::after(cfg.write_timeout);
+    let mut req = match request(c, &st, cfg, fields, end, read_dl) {
         Ok(r) => r,
         Err(Some(code)) => {
             let msg = if code == StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE {
@@ -184,7 +193,7 @@ fn on_headers(
             let me = c.clone();
             std::task::spawn(async move {
                 let _guard = guard;
-                answer(&me, &st, &mut resp, false).await;
+                answer(&me, &st, &mut resp, false, write_dl).await;
                 finish_request_stream(&me, &st);
             });
             return Ok(());
@@ -219,7 +228,7 @@ fn on_headers(
                 return;
             }
         };
-        answer(&me, &st, &mut resp, is_head).await;
+        answer(&me, &st, &mut resp, is_head, write_dl).await;
         finish_request_stream(&me, &st);
     });
     Ok(())
@@ -253,6 +262,7 @@ fn request(
     cfg: &Config,
     fields: Vec<HeaderField>,
     end: bool,
+    read_dl: Option<Instant>,
 ) -> Result<Request, Option<StatusCode>> {
     let mut method: Option<String> = None;
     let mut scheme: Option<String> = None;
@@ -292,10 +302,11 @@ fn request(
         if name == "cookie" {
             cookies.push(f.value.clone());
         } else {
-            headers.append(name, f.value.as_str());
+            headers.push(name, f.value.as_str());
         }
     }
-    if size > cfg.max_header_bytes {
+    // (Of a list larger than the limit the decoder gives the start.)
+    if size > cfg.max_header_bytes || headers.len() + cookies.len() > cfg.max_headers {
         return Err(Some(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE));
     }
     // (Cookies split over fields are one again, RFC 9113 8.2.3.)
@@ -314,7 +325,7 @@ fn request(
     }
     let (scheme, target) = match (scheme, path) {
         (Some(s), Some(p)) => {
-            if p.is_empty() {
+            if p.is_empty() || !wire::valid_target(p.as_str()) {
                 return Err(None);
             } else {
                 (s, p)
@@ -322,6 +333,17 @@ fn request(
         }
         _ => return Err(None),
     };
+    // One host, and nothing but one (as on HTTP/1.1).
+    let hosts = headers.get_all("host");
+    if hosts.len() > 1
+        || hosts.iter().any(|h| !wire::valid_host(*h))
+        || authority.as_ref().is_some_and(|a| {
+            !wire::valid_host(a.as_str())
+                || hosts.iter().any(|h| !h.eq_ignore_ascii_case(a.as_str()))
+        })
+    {
+        return Err(None);
+    }
     let host = match authority {
         Some(a) => {
             if !headers.contains_key("host") {
@@ -333,13 +355,14 @@ fn request(
             .get("host")
             .map_or_else(|| cfg.addr.clone(), |h| h.to_string()),
     };
-    let want = match headers.get("content-length") {
-        Some(v) => match v.trim().parse::<u64>() {
-            Ok(n) => Some(n),
-            Err(_) => return Err(None),
-        },
-        None => None,
-    };
+    let mut want: Option<u64> = None;
+    for v in headers.get_all("content-length").iter() {
+        let n = wire::parse_length(*v);
+        if n.is_none() || (want.is_some() && want != n) {
+            return Err(None);
+        }
+        want = n;
+    }
     if end && want.is_some_and(|n| n != 0) {
         return Err(None);
     }
@@ -366,14 +389,32 @@ fn request(
     req.body = if end {
         Body::empty()
     } else {
-        Body::from_reader_with_len(BodyReader::new(c.clone(), st.clone(), None, false), want)
+        Body::from_reader_with_len(BodyReader::new(c.clone(), st.clone(), read_dl, false), want)
     };
     Ok(req)
 }
 
-// Writes resp on st: HEADERS (the head as on HTTP/1.1, without connection-
-// specific fields), then the body as DATA.
-async fn answer(c: &Arc<Core>, st: &Arc<Stream>, resp: &mut Response, is_head: bool) {
+// Writes resp on st until the deadline, past which st is reset.
+async fn answer(
+    c: &Arc<Core>,
+    st: &Arc<Stream>,
+    resp: &mut Response,
+    is_head: bool,
+    deadline: Option<Instant>,
+) {
+    let r = wire::with_deadline(deadline, async {
+        write_response(c, st, resp, is_head).await;
+        Ok(())
+    })
+    .await;
+    if r.is_err() {
+        c.reset(st, h2::CANCEL);
+    }
+}
+
+// HEADERS (the head as on HTTP/1.1, without connection-specific fields), then
+// the body as DATA.
+async fn write_response(c: &Arc<Core>, st: &Arc<Stream>, resp: &mut Response, is_head: bool) {
     let code = resp.status.as_u16();
     let mut fields: Vec<HeaderField> = Vec::new();
     fields.push(HeaderField::new(":status", code.to_string().as_str()));
@@ -396,7 +437,7 @@ async fn answer(c: &Arc<Core>, st: &Arc<Stream>, resp: &mut Response, is_head: b
         ));
     }
     for (k, v) in resp.headers.iter() {
-        if h2::connection_specific(k.as_str()) {
+        if h2::connection_specific(k.as_str()) || !wire::valid_name(k.as_str()) {
             continue;
         }
         fields.push(HeaderField::new(k.as_str(), v.as_str()));
@@ -439,7 +480,8 @@ async fn answer(c: &Arc<Core>, st: &Arc<Stream>, resp: &mut Response, is_head: b
             None => c.write_data(st, b, true, None).await,
         }
     } else {
-        send_body(c, st, &mut resp.body, &resp.trailers).await
+        let want = wire::told_length(&resp.headers, resp.body.len());
+        send_body(c, st, &mut resp.body, &resp.trailers, want).await
     };
     if r.is_err() {
         c.reset(st, h2::INTERNAL_ERROR);
@@ -467,11 +509,20 @@ async fn send_body(
     st: &Arc<Stream>,
     body: &mut Body,
     trailers: &Arc<std::sync::Mutex<HeaderMap>>,
+    want: Option<u64>,
 ) -> io::Result<()> {
     let mut buf = std::vec::from_elem(0u8, 16384);
+    let mut left = want;
     loop {
-        let n = body.read(buf.as_mut_slice()).await?;
+        let max = match left {
+            Some(n) if n < buf.len() as u64 => n as usize,
+            _ => buf.len(),
+        };
+        let n = body.read(&mut buf[..max]).await?;
         if n == 0 {
+            if left.is_some_and(|n| n > 0) {
+                return Err(wire::short_body());
+            }
             let snap = match trailers.lock() {
                 Ok(t) => t.clone(),
                 Err(p) => p.into_inner().clone(),
@@ -483,5 +534,8 @@ async fn send_body(
             return c.end_stream(st, None).await;
         }
         c.write_data(st, &buf[..n], false, None).await?;
+        if let Some(x) = &mut left {
+            *x -= n as u64;
+        }
     }
 }

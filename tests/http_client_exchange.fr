@@ -1,0 +1,278 @@
+// How the client sends and what it takes: the answer read while the body is
+// sent, idle connections looked at before they are used, credentials and
+// redirects, header names. Servers by hand on localhost.
+
+use std::{
+    future::Future,
+    io::{AsyncReadExt, AsyncWriteExt},
+    net::{TcpListener, TcpStream},
+    sync::{Arc, Mutex},
+    task,
+    time::{self, Duration},
+};
+
+use http::{Client, ErrorKind, HeaderMap, Protocols, Request, Response, Server};
+
+// A request's head (None at the end of the stream).
+async fn read_head(s: &mut TcpStream) -> Option<String> {
+    let mut head: Vec<u8> = Vec::new();
+    let mut b = [0u8; 1];
+    while !head.ends_with(b"\r\n\r\n") {
+        match s.read(&mut b).await {
+            Ok(1) => head.push(b[0]),
+            _ => return None,
+        }
+    }
+    Some(String::from_utf8(head).unwrap())
+}
+
+// Accepts connections and answers each with `answer(stream)`.
+async fn listen<F, Fut>(answer: F) -> u16
+where
+    F: Fn(TcpStream) -> Fut + Send + 'static,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = l.local_addr().unwrap().port();
+    task::spawn(async move {
+        while let Ok((s, _)) = l.accept().await {
+            task::spawn(answer(s));
+        }
+    });
+    port
+}
+
+// The echo server over HTTP/1.1, or HTTP/2 without TLS.
+async fn echo(h2: bool) -> (u16, Client) {
+    let mut p = Protocols::default();
+    p.set_unencrypted_http2(true);
+    let server = Server::bind("127.0.0.1:0").await.unwrap().protocols(p);
+    let port = server.local_addr().port();
+    task::spawn(async move {
+        let _ = server
+            .serve(async |req: Request| {
+                if req.path() == "/early" {
+                    return Response::from_string("early").with_header("X-Body", "unread");
+                }
+                Response::from_body(req.into_body())
+            })
+            .await;
+    });
+    let b = Client::builder().timeout(Duration::from_secs(20));
+    let c = if h2 { b.http2_prior_knowledge() } else { b };
+    (port, c.build().unwrap())
+}
+
+#[test]
+async fn the_answer_is_read_while_the_body_is_sent() {
+    // (More than sockets and windows hold: sent whole first, both sides
+    // waited for each other.)
+    let data: Vec<u8> = (0..24_000_000usize).map(|i| (i / 7) as u8).collect();
+    for h2 in [false, true] {
+        let (port, c) = echo(h2).await;
+        let url = format!("http://127.0.0.1:{}/echo", port);
+        let r = c
+            .post(url.as_str())
+            .body(data.clone())
+            .send()
+            .await
+            .unwrap();
+        assert!(r.bytes().await.unwrap() == data, "h2: {}", h2);
+        // An answer that does not wait for the body.
+        let url = format!("http://127.0.0.1:{}/early", port);
+        let r = c
+            .post(url.as_str())
+            .body(data.clone())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.text().await.unwrap(), "early");
+    }
+}
+
+#[test]
+async fn a_slow_reader_gets_every_byte() {
+    // (Over HTTP/2: the part of the buffer already read is dropped on the
+    // way.)
+    let data: Vec<u8> = (0..6_000_000usize).map(|i| (i / 11) as u8).collect();
+    let (port, c) = echo(true).await;
+    let url = format!("http://127.0.0.1:{}/echo", port);
+    let mut body = c
+        .post(url.as_str())
+        .body(data.clone())
+        .send()
+        .await
+        .unwrap()
+        .into_body();
+    let mut got: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 9_973];
+    loop {
+        let n = body.read(&mut buf).await.unwrap();
+        if n == 0 {
+            break;
+        }
+        got.extend_from_slice(&buf[..n]);
+        if got.len() % 5 == 0 {
+            task::yield_now().await;
+        }
+    }
+    assert!(got == data);
+}
+
+#[test]
+async fn an_answer_before_the_connection_closes_is_not_lost() {
+    let port = listen(async |mut s: TcpStream| {
+        read_head(&mut s).await;
+        let _ = s
+            .write_all(b"HTTP/1.1 413 Payload Too Large\r\nContent-Length: 3\r\nConnection: close\r\n\r\nbig")
+            .await;
+        let _ = s.shutdown().await;
+        // (Reads on for a moment, as servers do, then closes with more to
+        // come.)
+        let mut buf = [0u8; 65536];
+        for _ in 0..8 {
+            let _ = s.read(&mut buf).await;
+        }
+    })
+    .await;
+    let c = Client::builder()
+        .timeout(Duration::from_secs(20))
+        .build()
+        .unwrap();
+    let r = c
+        .post(format!("http://127.0.0.1:{}/", port).as_str())
+        .body(vec![b'x'; 30_000_000])
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status().as_u16(), 413);
+}
+
+#[test]
+async fn idle_connections_are_looked_at() {
+    // Answers, then closes 50 ms later; /two sends one answer too many.
+    let port = listen(async |mut s: TcpStream| {
+        while let Some(head) = read_head(&mut s).await {
+            if head.contains("content-length: 1") || head.contains("Content-Length: 1") {
+                let mut b = [0u8; 1];
+                let _ = s.read(&mut b).await;
+            }
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\nok")
+                .await;
+            if head.starts_with("GET /two") {
+                time::sleep(Duration::from_millis(20)).await;
+                let _ = s
+                    .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 4\r\n\r\nevil")
+                    .await;
+            } else {
+                time::sleep(Duration::from_millis(50)).await;
+                return;
+            }
+        }
+    })
+    .await;
+    let c = Client::new();
+    let base = format!("http://127.0.0.1:{}", port);
+    for _ in 0..4 {
+        // (A POST is not sent twice, so it needs a connection that lives.)
+        let r = c
+            .post(format!("{}/p", base).as_str())
+            .body("x")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(r.text().await.unwrap(), "ok");
+        time::sleep(Duration::from_millis(120)).await;
+    }
+    assert_eq!(c.get(format!("{}/two", base).as_str()).send().await.unwrap().text().await.unwrap(), "ok");
+    time::sleep(Duration::from_millis(80)).await;
+    assert_eq!(c.get(format!("{}/x", base).as_str()).send().await.unwrap().text().await.unwrap(), "ok");
+}
+
+#[test]
+async fn credentials_stay_with_their_host() {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    let other = listen(move |mut s: TcpStream| {
+        let seen = seen2.clone();
+        async move {
+            let head = read_head(&mut s).await.unwrap().to_ascii_lowercase();
+            seen.lock().unwrap().push(head);
+            let _ = s
+                .write_all(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 0\r\n\r\n")
+                .await;
+        }
+    })
+    .await;
+    let seen3 = seen.clone();
+    let first = listen(move |mut s: TcpStream| {
+        let seen = seen3.clone();
+        async move {
+            let head = read_head(&mut s).await.unwrap().to_ascii_lowercase();
+            seen.lock().unwrap().push(head);
+            let r = format!("HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{}/\r\nConnection: close\r\nContent-Length: 0\r\n\r\n", other);
+            let _ = s.write_all(r.as_bytes()).await;
+        }
+    })
+    .await;
+    let mut h = HeaderMap::new();
+    h.insert("Authorization", "Bearer default");
+    h.insert("X-Mine", "1");
+    let c = Client::builder().default_headers(h).build().unwrap();
+    let url = format!("http://127.0.0.1:{}/", first);
+    c.get(url.as_str())
+        .header("Proxy-Authorization", "secret")
+        .header("Cookie", "secret")
+        .send()
+        .await
+        .unwrap();
+    {
+        let v = seen.lock().unwrap();
+        assert!(v[0].contains("bearer default") && v[0].contains("secret"));
+        assert!(!v[1].contains("authorization") && !v[1].contains("cookie") && v[1].contains("x-mine"));
+    }
+    // user:password@ in a URL: basic authentication, and shown nowhere.
+    let url = format!("http://me:p%40ss@127.0.0.1:{}/", other);
+    let r = Client::new().get(url.as_str()).send().await.unwrap();
+    assert_eq!(r.url().unwrap().as_str(), format!("http://127.0.0.1:{}/", other));
+    assert!(seen.lock().unwrap()[2].contains("authorization: basic bwu6cebzcw=="));
+    let e = Client::new()
+        .get("http://me:pass@127.0.0.1:1/")
+        .send()
+        .await
+        .unwrap_err();
+    assert!(!e.to_string().contains("pass"), "{}", e);
+}
+
+#[test]
+async fn header_names_are_tokens() {
+    let (port, c) = echo(false).await;
+    let url = format!("http://127.0.0.1:{}/", port);
+    for name in ["X-A: 1\r\nInjected", "a b", ""] {
+        let e = c
+            .get(url.as_str())
+            .header(name, "v")
+            .send()
+            .await
+            .unwrap_err();
+        assert_eq!(e.kind(), ErrorKind::Builder);
+    }
+}
+
+#[test]
+async fn a_short_body_is_an_error() {
+    let port = listen(async |mut s: TcpStream| {
+        read_head(&mut s).await;
+        time::sleep(Duration::from_secs(10)).await;
+    })
+    .await;
+    let e = Client::new()
+        .post(format!("http://127.0.0.1:{}/", port).as_str())
+        .header("Content-Length", "9")
+        .body("hello")
+        .send()
+        .await
+        .unwrap_err();
+    assert!(e.to_string().contains("Content-Length"), "{}", e);
+}

@@ -657,6 +657,12 @@ impl HeaderMap {
         had
     }
 
+    // append without its search, for a message's fields: the search would
+    // make reading them quadratic.
+    pub(crate) fn push(&mut self, name: &str, value: &str) {
+        self.v.push((name.to_ascii_lowercase(), value.to_string()));
+    }
+
     /// Removes all the values of the header `name`.
     ///
     /// Returns the first of them, if it had any.
@@ -786,6 +792,10 @@ impl Body {
 
     /// Creates a streaming body whose bytes are read from `r` when it is sent,
     /// with an optional known byte length `len` (`Content-Length`).
+    ///
+    /// Of a body with a length, `len` bytes are sent: what `r` has beyond is
+    /// left out, and an `r` that ends before makes sending fail (the length
+    /// was announced already, so the connection cannot be used further).
     pub fn from_reader_with_len<R: AsyncRead + Send + 'static>(r: R, len: Option<u64>) -> Body {
         let b: Box<dyn AsyncRead + Send> = Box::new(r);
         Body {
