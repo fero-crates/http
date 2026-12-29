@@ -119,6 +119,13 @@ async fn a_slow_reader_gets_every_byte() {
     assert!(got == data);
 }
 
+// How long a server waits after each read of a body it refused. (Windows drops
+// an answer not read before the reset that follows.)
+#[cfg(target_os = "windows")]
+const LINGER: Duration = Duration::from_millis(50);
+#[cfg(not(target_os = "windows"))]
+const LINGER: Duration = Duration::ZERO;
+
 #[test]
 async fn an_answer_before_the_connection_closes_is_not_lost() {
     let port = listen(async |mut s: TcpStream| {
@@ -132,10 +139,7 @@ async fn an_answer_before_the_connection_closes_is_not_lost() {
         let mut buf = [0u8; 65536];
         for _ in 0..8 {
             let _ = s.read(&mut buf).await;
-            // (Windows drops an answer not read before the reset that follows.)
-            if cfg!(windows) {
-                time::sleep(Duration::from_millis(50)).await;
-            }
+            time::sleep(LINGER).await;
         }
     })
     .await;
