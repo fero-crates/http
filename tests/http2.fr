@@ -484,7 +484,7 @@ async fn trailers_and_full_duplex_streaming() {
     }
 
     impl ChanReader {
-        pub fn new(rx: mpsc::UnboundedReceiver<Vec<u8>>) -> ChanReader {
+        fn new(rx: mpsc::UnboundedReceiver<Vec<u8>>) -> ChanReader {
             ChanReader {
                 rx,
                 cur: Vec::new(),

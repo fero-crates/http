@@ -711,7 +711,7 @@ fn poll_chunked_step<R: AsyncBufRead + Unpin>(
                     Poll::Ready(Err(e)) => return Poll::Ready(Err(e.into())),
                     Poll::Pending => return Poll::Pending,
                 };
-                if line.len() != 0 {
+                if !line.is_empty() {
                     return Poll::Ready(Err(bad("missing CRLF after chunk")));
                 }
                 *phase = ChunkPhase::SizeLine;
